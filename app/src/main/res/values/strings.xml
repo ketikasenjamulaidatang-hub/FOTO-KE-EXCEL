@@ -1,0 +1,46 @@
+<resources>
+    <string name="app_name">Foto Tiang</string>
+    <string name="app_subtitle">Sisip Foto Excel • Batch &amp; ID Manual</string>
+
+    <string name="tab_process">Proses</string>
+    <string name="tab_logs">Log &amp; Hasil</string>
+    <string name="tab_settings">Pengaturan</string>
+
+    <string name="step_excel_title">Template Excel (.xlsx)</string>
+    <string name="step_excel_empty">Pilih file workbook Excel tujuan</string>
+    <string name="step_folder_title">Folder Induk Foto</string>
+    <string name="step_folder_empty">Pilih folder berisi subfolder ID tiang</string>
+    <string name="action_pick">Pilih</string>
+    <string name="action_change">Ganti</string>
+    <string name="action_create_sample">Template Contoh</string>
+    <string name="action_create_sample_short">Buat Contoh</string>
+
+    <string name="config_sheet_label">Nama Sheet</string>
+    <string name="config_start_row_label">Baris Awal ID</string>
+    <string name="mode_title">Mode Proses</string>
+    <string name="mode_batch">Batch Semua ID</string>
+    <string name="mode_manual">Input ID Manual</string>
+    <string name="manual_ids_label">Daftar ID Manual (pisah enter / koma / spasi)</string>
+    <string name="manual_ids_placeholder">T01, T02, T03\nT04; T05</string>
+
+    <string name="action_run">Jalankan &amp; Simpan Output</string>
+    <string name="action_running">Memproses foto…</string>
+    <string name="action_save_as">Simpan Ke…</string>
+    <string name="action_share">Bagikan</string>
+    <string name="action_open">Buka</string>
+    <string name="action_copy_log">Salin Log</string>
+    <string name="action_clear_log">Bersihkan</string>
+    <string name="action_reset_defaults">Reset Default</string>
+
+    <string name="status_ready">Siap</string>
+    <string name="status_processing">Proses</string>
+    <string name="status_done">Selesai</string>
+    <string name="status_error">Gagal</string>
+
+    <string name="cd_banner">Ilustrasi tiang telekomunikasi dan grid foto Excel</string>
+    <string name="cd_pick_excel">Pilih file template Excel</string>
+    <string name="cd_pick_folder">Pilih folder induk foto</string>
+    <string name="cd_delete_column">Hapus pemetaan kolom</string>
+    <string name="cd_edit_column">Ubah pemetaan kolom</string>
+    <string name="cd_add_column">Tambah kolom baru</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Foto Tiang",
+  "description": "Sisipkan foto inspeksi tiang secara otomatis ke template Excel (.xlsx) dalam mode batch atau ID manual.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
