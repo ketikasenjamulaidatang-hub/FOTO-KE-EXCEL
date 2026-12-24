@@ -15,8 +15,10 @@ import com.example.data.SettingsRepository
 import com.example.data.XlsxEngine
 import com.example.model.AppDestination
 import com.example.model.AppSettings
+import com.example.model.AssetProfile
 import com.example.model.ColumnMatchResult
 import com.example.model.ColumnRule
+import com.example.model.FitMode
 import com.example.model.FolderScanSummary
 import com.example.model.JobStatus
 import com.example.model.LogEntry
@@ -25,7 +27,7 @@ import com.example.model.MainUiState
 import com.example.model.OutputResult
 import com.example.model.ProcessMode
 import com.example.model.RowProcessResult
-import com.example.model.ScannedFolder
+import com.example.model.ScannedPhoto
 import com.example.model.SelectedWorkbook
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,10 +37,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.max
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepository = SettingsRepository(application)
@@ -48,7 +50,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var workbookBytes: ByteArray? = null
-    private var cachedFolders: List<ScannedFolder> = emptyList()
+    private var cachedPhotoIndex: List<ScannedPhoto> = emptyList()
     private var logSequence = 0L
 
     init {
@@ -57,6 +59,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { state ->
                 state.copy(
                     settings = saved,
+                    assetProfile = saved.assetProfile,
                     sheetName = saved.defaultSheetName,
                     startRowInput = saved.startRow.toString(),
                 )
@@ -65,11 +68,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(settings = latest) }
             }
         }
-        appendLog(LogLevel.INFO, "Siap. Pilih template Excel (.xlsx) dan folder induk foto untuk memulai.")
+        appendLog(
+            LogLevel.INFO,
+            "Siap (FTTH v5 Android). Pilih template .xlsx dan folder induk foto — output 1 file .xlsx tanpa log CSV/Excel.",
+        )
     }
 
     fun selectDestination(destination: AppDestination) {
         _uiState.update { it.copy(destination = destination) }
+    }
+
+    fun selectAssetProfile(profile: AssetProfile) {
+        val currentSheets = _uiState.value.selectedWorkbook?.sheetNames.orEmpty()
+        val nextSheet = when {
+            currentSheets.contains(profile.defaultSheet) -> profile.defaultSheet
+            currentSheets.any { it.equals(profile.defaultSheet, ignoreCase = true) } ->
+                currentSheets.first { it.equals(profile.defaultSheet, ignoreCase = true) }
+            currentSheets.isEmpty() -> profile.defaultSheet
+            else -> _uiState.value.sheetName
+        }
+
+        val updatedRules = profile.toColumnRules()
+        _uiState.update { state ->
+            state.copy(
+                assetProfile = profile,
+                sheetName = nextSheet,
+            )
+        }
+        updateSettings { s ->
+            s.copy(
+                assetProfile = profile,
+                defaultSheetName = profile.defaultSheet,
+                columnRules = updatedRules,
+            )
+        }
+        val bytes = workbookBytes
+        val startRow = _uiState.value.startRowInput.toIntOrNull() ?: _uiState.value.settings.startRow
+        if (bytes != null && currentSheets.contains(nextSheet)) {
+            refreshDetectedIds(bytes, nextSheet, startRow, updatedRules)
+        }
+        appendLog(LogLevel.INFO, "Profil aset diubah ke ${profile.label} (sheet default: ${profile.defaultSheet}).")
+    }
+
+    fun setFitMode(mode: FitMode) {
+        updateSettings { it.copy(fitMode = mode) }
     }
 
     fun setMode(mode: ProcessMode) {
@@ -85,7 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val bytes = workbookBytes ?: return
         val startRow = _uiState.value.startRowInput.toIntOrNull() ?: _uiState.value.settings.startRow
         if (_uiState.value.selectedWorkbook?.sheetNames?.contains(name) == true) {
-            refreshDetectedIds(bytes, name, startRow)
+            refreshDetectedIds(bytes, name, startRow, _uiState.value.settings.columnRules)
         }
     }
 
@@ -96,7 +138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val bytes = workbookBytes
         val sheet = _uiState.value.sheetName.trim()
         if (parsed != null && parsed >= 1 && bytes != null && sheet.isNotEmpty()) {
-            refreshDetectedIds(bytes, sheet, parsed)
+            refreshDetectedIds(bytes, sheet, parsed, _uiState.value.settings.columnRules)
         }
     }
 
@@ -112,10 +154,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(logs = emptyList(), rowResults = emptyList()) }
     }
 
-    fun getLogsPlainText(): String {
-        return _uiState.value.logs.joinToString("\n") { "[${it.timestamp}] ${it.message}" }
-    }
-
     fun onExcelPicked(uri: Uri) {
         val app = getApplication<Application>()
         viewModelScope.launch {
@@ -127,7 +165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         Intent.FLAG_GRANT_READ_URI_PERMISSION,
                     )
                 } catch (_: SecurityException) {
-                    // Some providers grant temporary read only
+                    // Temporary read permission only
                 }
 
                 val result = withContext(Dispatchers.IO) {
@@ -136,9 +174,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ?: throw IllegalStateException("Tidak dapat membaca file Excel.")
                     val startRow = _uiState.value.startRowInput.toIntOrNull()
                         ?: _uiState.value.settings.startRow
-                    val preferredSheet = _uiState.value.sheetName.trim()
-                        .ifBlank { _uiState.value.settings.defaultSheetName }
-                    val preview = XlsxEngine.inspectWorkbook(bytes, preferredSheet, startRow)
+                    val preferredSheet = _uiState.value.assetProfile.defaultSheet
+                    val rules = _uiState.value.settings.columnRules
+                    val preview = XlsxEngine.inspectWorkbook(bytes, preferredSheet, startRow, rules)
                     Triple(name, bytes, preview)
                 }
 
@@ -154,6 +192,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sizeBytes = bytes.size.toLong(),
                             sheetNames = preview.sheetNames,
                             detectedIds = preview.detectedIds,
+                            detectedGroupSummary = preview.columnGroupsSummary,
                             isSample = false,
                         ),
                         outputResult = null,
@@ -161,7 +200,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 appendLog(
                     LogLevel.INFO,
-                    "Template dimuat: $name • Sheet '${preview.preferredSheetName}' (${preview.detectedIds.size} ID terdeteksi).",
+                    "Template dimuat: $name • Sheet: ${preview.sheetNames.joinToString(", ")}",
+                )
+                appendLog(
+                    LogLevel.INFO,
+                    "Mapping (${preview.preferredSheetName}): ${preview.columnGroupsSummary} • ${preview.detectedIds.size} ID",
                 )
             } catch (e: Exception) {
                 _uiState.update {
@@ -177,7 +220,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun generateSampleTemplate() {
         val state = _uiState.value
-        val sheet = state.sheetName.trim().ifBlank { state.settings.defaultSheetName }
+        val sheet = state.sheetName.trim().ifBlank { state.assetProfile.defaultSheet }
         val startRow = state.startRowInput.toIntOrNull()?.coerceAtLeast(2) ?: 10
         val rules = state.settings.columnRules
         val app = getApplication<Application>()
@@ -196,10 +239,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val file = ExcelShareHelper.saveToCache(
                         app,
                         "excel_templates",
-                        "template_foto_tiang.xlsx",
+                        "template_${PoleLogic.sanitizeFileToken(state.assetProfile.label.lowercase())}.xlsx",
                         generated,
                     )
-                    val insp = XlsxEngine.inspectWorkbook(generated, sheet, startRow)
+                    val insp = XlsxEngine.inspectWorkbook(generated, sheet, startRow, rules)
                     Triple(generated, file, insp)
                 }
 
@@ -215,6 +258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sizeBytes = bytes.size.toLong(),
                             sheetNames = preview.sheetNames,
                             detectedIds = preview.detectedIds,
+                            detectedGroupSummary = preview.columnGroupsSummary,
                             isSample = true,
                         ),
                         snackbarMessage = "Template contoh '${sampleFile.name}' siap dipakai.",
@@ -251,7 +295,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 _uiState.update { it.copy(snackbarMessage = "File berhasil disimpan.") }
-                appendLog(LogLevel.SUCCESS, "File berhasil diekspor ke penyimpanan perangkat.")
+                appendLog(LogLevel.SUCCESS, "File output disimpan ke penyimpanan perangkat.")
             } catch (e: Exception) {
                 _uiState.update { it.copy(snackbarMessage = "Gagal menyimpan: ${e.message}") }
                 appendLog(LogLevel.ERROR, "Gagal menyimpan file: ${e.message}")
@@ -273,29 +317,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // Best-effort persistence
                 }
 
-                val (folderName, folders) = withContext(Dispatchers.IO) {
-                    val name = DocumentScanner.queryTreeDisplayName(app.contentResolver, treeUri)
-                    val scanned = DocumentScanner.scanPoleFolders(app.contentResolver, treeUri)
-                    name to scanned
+                val scan = withContext(Dispatchers.IO) {
+                    DocumentScanner.scanAndIndexTree(app.contentResolver, treeUri)
                 }
 
-                cachedFolders = folders
-                val totalPhotos = folders.sumOf { it.photos.size }
+                cachedPhotoIndex = scan.allPhotos
                 _uiState.update {
                     it.copy(
                         isScanningFolder = false,
                         selectedFolder = FolderScanSummary(
                             uri = treeUri,
-                            displayName = folderName,
-                            subfolderCount = folders.size,
-                            totalPhotoCount = totalPhotos,
-                            sampleFolderNames = folders.take(8).map { f -> f.name },
+                            displayName = scan.folderName,
+                            subfolderCount = scan.folders.size,
+                            totalPhotoCount = scan.allPhotos.size,
+                            sampleFolderNames = scan.folders.take(8).map { f -> f.name },
                         ),
                     )
                 }
                 appendLog(
                     LogLevel.INFO,
-                    "Folder induk dipindai: '$folderName' • ${folders.size} subfolder ID • $totalPhotos file foto.",
+                    "Total foto terindeks: ${scan.allPhotos.size} file (${scan.folders.size} subfolder) dari '${scan.folderName}'.",
                 )
             } catch (e: Exception) {
                 _uiState.update {
@@ -309,6 +350,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Runs the complete FTTH v5 insertion pipeline and produces EXACTLY ONE `.xlsx` output file
+     * (`<stem>_output.xlsx`) with NO split parts and NO extra CSV/Excel log files!
+     */
     fun startProcess() {
         val state = _uiState.value
         if (state.jobStatus == JobStatus.RUNNING) return
@@ -355,107 +400,171 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     jobStatus = JobStatus.RUNNING,
-                    progressFraction = 0.02f,
-                    progressMessage = "Membaca struktur sheet '$sheet'…",
+                    progressFraction = 0.03f,
+                    progressMessage = "Membaca struktur & merged cells '$sheet'…",
                     rowResults = emptyList(),
                     outputResult = null,
                 )
             }
-            appendLog(LogLevel.INFO, "=== Mulai proses (${state.mode.label}) • Sheet: $sheet ===")
+            appendLog(
+                LogLevel.INFO,
+                "=== Mulai ${state.assetProfile.label} (${state.mode.label}) • ${state.settings.fitMode.label} • Q${state.settings.jpegQuality} • Max ${state.settings.maxPhotoKb}KB ===",
+            )
 
             try {
                 val settings = state.settings
                 val outcome = withContext(Dispatchers.IO) {
-                    val inspection = XlsxEngine.readSheetInspection(bytes, sheet, startRow)
+                    val inspection = XlsxEngine.readSheetInspection(bytes, sheet, startRow, rules)
+                    appendLogFromBackground(
+                        LogLevel.INFO,
+                        "Mapping (${inspection.sheetName}): ${XlsxEngine.formatColumnGroups(inspection.columnGroups)}",
+                    )
 
-                    // Build target list mirroring Python script logic
+                    // Build normalized lookup across ALL detected column groups (supports side-by-side groups)
+                    data class TargetItem(
+                        val rowNum: Int,
+                        val poleId: String,
+                        val idColIndex: Int,
+                        val colMap: Map<String, String>, // categoryKey -> columnLetter
+                        val isAppended: Boolean,
+                    )
+
+                    val rowByNorm = LinkedHashMap<String, MutableList<TargetItem>>()
+                    for (group in inspection.columnGroups) {
+                        for (r in startRow..inspection.maxRow) {
+                            val valText = inspection.cellValues[r to group.idColIndex]?.trim().orEmpty()
+                            if (valText.isNotEmpty()) {
+                                val key = PoleLogic.normId(valText)
+                                rowByNorm.getOrPut(key) { ArrayList() }.add(
+                                    TargetItem(
+                                        rowNum = r,
+                                        poleId = valText,
+                                        idColIndex = group.idColIndex,
+                                        colMap = group.columns,
+                                        isAppended = false,
+                                    )
+                                )
+                            }
+                        }
+                    }
+
                     val appendedRows = ArrayList<AppendedRowCell>()
-                    val targets: List<Triple<Int, String, Boolean>> = if (state.mode == ProcessMode.MANUAL) {
-                        var nextRow = maxOf(inspection.maxRow + 1, startRow)
+                    val targets: List<TargetItem> = if (state.mode == ProcessMode.MANUAL) {
+                        val firstGroup = inspection.columnGroups.first()
+                        var nextRow = max(startRow, inspection.maxRow + 1)
                         manualIds.map { mid ->
-                            val existingRow = inspection.rowById[mid]
-                                ?: inspection.rowById.entries.firstOrNull { it.key.equals(mid, ignoreCase = true) }?.value
-                            if (existingRow != null) {
-                                Triple(existingRow, mid, false)
+                            val key = PoleLogic.normId(mid)
+                            val existing = rowByNorm[key]?.firstOrNull()
+                            if (existing != null) {
+                                existing
                             } else {
                                 val r = nextRow++
-                                appendedRows.add(AppendedRowCell(r, mid))
-                                Triple(r, mid, true)
+                                appendedRows.add(AppendedRowCell(r, firstGroup.idColIndex, mid))
+                                TargetItem(
+                                    rowNum = r,
+                                    poleId = mid,
+                                    idColIndex = firstGroup.idColIndex,
+                                    colMap = firstGroup.columns,
+                                    isAppended = true,
+                                )
                             }
                         }
                     } else {
-                        inspection.rowById.entries.map { (id, r) -> Triple(r, id, false) }
+                        rowByNorm.values.flatten()
                     }
 
                     if (targets.isEmpty()) {
-                        throw IllegalStateException("Tidak ada ID tiang ditemukan mulai baris $startRow di sheet '$sheet'.")
+                        throw IllegalStateException("Tidak ada ID ditemukan mulai baris $startRow di sheet '$sheet'.")
                     }
 
+                    // Build keyword lookup map combining custom ColumnRules + active AssetProfile defaults
+                    val keywordByCategory = HashMap<String, List<String>>()
+                    for ((cat, kws) in state.assetProfile.defaultKeywords) {
+                        keywordByCategory[cat] = kws
+                    }
+                    for (rule in rules) {
+                        keywordByCategory[rule.resolvedCategory] = rule.keywords
+                    }
+                    val titleByCategory = mapOf(
+                        "aksesoris" to "Aksesoris",
+                        "label" to "Label",
+                        "pondasi" to "Pondasi",
+                        "full" to "Full",
+                    )
+
+                    val maxBytes = max(15_000, settings.maxPhotoKb * 1024)
                     val pendingImages = ArrayList<PendingCellImage>()
                     val rowResults = ArrayList<RowProcessResult>()
                     var insertedCount = 0
                     var missingCount = 0
 
-                    targets.forEachIndexed { idx, (rowNum, poleId, isAppended) ->
-                        val frac = (idx.toFloat() / targets.size.toFloat()) * 0.85f + 0.05f
+                    targets.forEachIndexed { idx, target ->
+                        val frac = (idx.toFloat() / targets.size.toFloat()) * 0.84f + 0.06f
                         withContext(Dispatchers.Main) {
                             _uiState.update {
                                 it.copy(
                                     progressFraction = frac,
-                                    progressMessage = "Memproses $poleId (${idx + 1}/${targets.size})",
+                                    progressMessage = "Memproses ${target.poleId} (${idx + 1}/${targets.size})",
                                 )
                             }
                         }
 
-                        val folderMatch = PoleLogic.findFolderMatch(cachedFolders, poleId)
-                        if (folderMatch == null) {
-                            missingCount++
-                            rowResults.add(
-                                RowProcessResult(
-                                    poleId = poleId,
-                                    rowNumber = rowNum,
-                                    folderFound = false,
-                                    appendedRow = isAppended,
-                                )
-                            )
-                            appendLogFromBackground(LogLevel.WARNING, "[MISS] $poleId: folder tidak ditemukan")
-                            return@forEachIndexed
-                        }
-
-                        val rowHeightPt = inspection.rowHeightsPt[rowNum] ?: settings.fallbackRowHeightPt
+                        val usedUrisForRow = HashSet<String>()
                         val colMatches = ArrayList<ColumnMatchResult>()
+                        var matchedAnyFolder: String? = null
 
-                        for (rule in rules) {
-                            val colIdx = PoleLogic.columnLetterToIndex(rule.columnLetter)
-                            if (colIdx < 0) continue
+                        // Deterministic order: 1. aksesoris, 2. label, 3. pondasi, 4. full (+ any extra custom cols)
+                        for ((catKey, colLetter) in target.colMap) {
+                            val keywords = keywordByCategory[catKey]
+                                ?: rules.firstOrNull { it.columnLetter.equals(colLetter, ignoreCase = true) }?.keywords
+                                ?: listOf(catKey)
+                            val ruleTitle = titleByCategory[catKey]
+                                ?: rules.firstOrNull { it.columnLetter.equals(colLetter, ignoreCase = true) }?.title
+                                ?: catKey.replaceFirstChar { it.uppercase() }
 
-                            val candidate = PoleLogic.chooseBestPhoto(folderMatch.photos, rule.keywords)
+                            val candidate = PoleLogic.chooseBestIndexedPhoto(
+                                photoIndex = cachedPhotoIndex,
+                                idTiang = target.poleId,
+                                keywords = keywords,
+                                excludeUris = usedUrisForRow,
+                            )
+
                             if (candidate == null) {
                                 missingCount++
                                 colMatches.add(
                                     ColumnMatchResult(
-                                        columnLetter = rule.columnLetter,
-                                        ruleTitle = rule.title,
+                                        columnLetter = colLetter,
+                                        ruleTitle = ruleTitle,
                                         inserted = false,
-                                        reason = "foto tidak cocok",
+                                        reason = "foto tidak ditemukan",
                                     )
                                 )
                                 appendLogFromBackground(
                                     LogLevel.WARNING,
-                                    "[MISS] $poleId (${rule.columnLetter}): foto tidak cocok",
+                                    "[MISS] ${target.poleId} ($catKey/$colLetter): foto tidak ditemukan",
                                 )
                                 continue
                             }
 
-                            val colWidthChars = inspection.colWidthsChars[colIdx] ?: settings.fallbackColWidthChars
-                            val (maxW, maxH) = PoleLogic.computeTargetMaxPx(rowHeightPt, colWidthChars)
+                            usedUrisForRow.add(candidate.documentUri.toString())
+                            if (matchedAnyFolder == null) matchedAnyFolder = candidate.parentName
+
+                            val box = XlsxEngine.getMergedBoxPx(
+                                inspection = inspection,
+                                row1Based = target.rowNum,
+                                colLetter = colLetter,
+                                padPx = PoleLogic.DEFAULT_PAD_PX,
+                                dpiScale = settings.dpiScale,
+                            )
 
                             val jpeg = ImageProcessor.processToJpeg(
                                 contentResolver = app.contentResolver,
                                 uri = candidate.documentUri,
-                                maxWidthPx = maxW,
-                                maxHeightPx = maxH,
+                                boxWidthPx = box.boxWidthPx,
+                                boxHeightPx = box.boxHeightPx,
+                                fitMode = settings.fitMode,
                                 jpegQuality = settings.jpegQuality,
+                                maxBytes = maxBytes,
                                 autoRotateExif = settings.autoRotateExif,
                             )
 
@@ -463,8 +572,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 missingCount++
                                 colMatches.add(
                                     ColumnMatchResult(
-                                        columnLetter = rule.columnLetter,
-                                        ruleTitle = rule.title,
+                                        columnLetter = colLetter,
+                                        ruleTitle = ruleTitle,
                                         inserted = false,
                                         sourceFileName = candidate.name,
                                         reason = "gagal decode gambar",
@@ -472,42 +581,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 )
                                 appendLogFromBackground(
                                     LogLevel.ERROR,
-                                    "[ERR] $poleId (${rule.columnLetter}): gagal membuka ${candidate.name}",
+                                    "[ERR] ${target.poleId} ($catKey/$colLetter): gagal membaca ${candidate.name}",
                                 )
                                 continue
                             }
 
-                            val safeName = PoleLogic.sanitizeFileToken("${poleId}_${rule.columnLetter}")
+                            // Exact centered offset inside merged/single cell box so ALL 4 photos align identically
+                            val colOff = PoleLogic.computeCenteredOffsetPx(
+                                boxTotalPx = box.totalWidthPx,
+                                displaySizePx = jpeg.displayWidthPx,
+                                padPx = PoleLogic.DEFAULT_PAD_PX,
+                            )
+                            val rowOff = PoleLogic.computeCenteredOffsetPx(
+                                boxTotalPx = box.totalHeightPx,
+                                displaySizePx = jpeg.displayHeightPx,
+                                padPx = PoleLogic.DEFAULT_PAD_PX,
+                            )
+
+                            val safeName = PoleLogic.sanitizeFileToken("${target.poleId}_${catKey}_${target.rowNum}")
                             pendingImages.add(
                                 PendingCellImage(
-                                    rowNumber = rowNum,
-                                    columnIndex = colIdx,
+                                    anchorRow1Based = box.anchorRow1Based,
+                                    anchorCol0Based = box.anchorCol0Based,
+                                    anchorCellRef = box.anchorCell,
                                     jpegBytes = jpeg.bytes,
-                                    widthPx = jpeg.widthPx,
-                                    heightPx = jpeg.heightPx,
+                                    displayWidthPx = jpeg.displayWidthPx,
+                                    displayHeightPx = jpeg.displayHeightPx,
+                                    colOffsetPx = colOff,
+                                    rowOffsetPx = rowOff,
                                     imageName = "$safeName.jpg",
                                 )
                             )
                             insertedCount++
                             colMatches.add(
                                 ColumnMatchResult(
-                                    columnLetter = rule.columnLetter,
-                                    ruleTitle = rule.title,
+                                    columnLetter = colLetter,
+                                    ruleTitle = ruleTitle,
                                     inserted = true,
                                     sourceFileName = candidate.name,
-                                    widthPx = jpeg.widthPx,
-                                    heightPx = jpeg.heightPx,
+                                    widthPx = jpeg.displayWidthPx,
+                                    heightPx = jpeg.displayHeightPx,
+                                    sizeBytes = jpeg.bytes.size,
+                                    anchorCell = box.anchorCell,
                                 )
                             )
                         }
 
                         rowResults.add(
                             RowProcessResult(
-                                poleId = poleId,
-                                rowNumber = rowNum,
-                                folderFound = true,
-                                folderName = folderMatch.name,
-                                appendedRow = isAppended,
+                                poleId = target.poleId,
+                                rowNumber = target.rowNum,
+                                folderFound = matchedAnyFolder != null,
+                                folderName = matchedAnyFolder,
+                                appendedRow = target.isAppended,
                                 columns = colMatches,
                             )
                         )
@@ -517,7 +643,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update {
                             it.copy(
                                 progressFraction = 0.93f,
-                                progressMessage = "Menyimpan file output Excel…",
+                                progressMessage = "Menyimpan 1 file output Excel…",
                             )
                         }
                     }
@@ -530,6 +656,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         defaultRowHeightPt = settings.fallbackRowHeightPt,
                     )
 
+                    // Single output file ONLY — no part splits, no CSV/Excel log files!
                     val outName = "${wbInfo.stem}_output.xlsx"
                     val outFile = ExcelShareHelper.saveToCache(
                         app,
@@ -555,15 +682,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         jobStatus = JobStatus.DONE,
                         progressFraction = 1f,
-                        progressMessage = "Selesai • ${outputResult.insertedPhotos} foto masuk",
+                        progressMessage = "Selesai • 1 file output (${outputResult.insertedPhotos} foto masuk)",
                         outputResult = outputResult,
                         rowResults = rowResults,
-                        snackbarMessage = "Selesai! ${outputResult.insertedPhotos} foto masuk, ${outputResult.missingCount} missing.",
+                        snackbarMessage = "Selesai! 1 file '${outputResult.fileName}' siap (${outputResult.insertedPhotos} foto masuk).",
                     )
                 }
                 appendLog(
                     LogLevel.SUCCESS,
-                    "SELESAI -> ${outputResult.fileName} | Foto masuk: ${outputResult.insertedPhotos} | Missing: ${outputResult.missingCount}",
+                    "SELESAI -> ${outputResult.fileName} | Foto masuk: ${outputResult.insertedPhotos} | Missing: ${outputResult.missingCount} (tanpa file log tambahan)",
                 )
             } catch (e: Exception) {
                 _uiState.update {
@@ -583,7 +710,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val next = transform(_uiState.value.settings)
-        _uiState.update { it.copy(settings = next) }
+        _uiState.update { it.copy(settings = next, assetProfile = next.assetProfile) }
         viewModelScope.launch {
             settingsRepository.saveSettings(next)
         }
@@ -628,6 +755,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     settings = defaults,
+                    assetProfile = defaults.assetProfile,
                     sheetName = defaults.defaultSheetName,
                     startRowInput = defaults.startRow.toString(),
                     snackbarMessage = "Pengaturan dikembalikan ke default.",
@@ -636,17 +764,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun refreshDetectedIds(bytes: ByteArray, sheetName: String, startRow: Int) {
+    private fun refreshDetectedIds(
+        bytes: ByteArray,
+        sheetName: String,
+        startRow: Int,
+        rules: List<ColumnRule>,
+    ) {
         viewModelScope.launch {
             try {
-                val ids = withContext(Dispatchers.IO) {
-                    XlsxEngine.readSheetInspection(bytes, sheetName, startRow).rowById.keys.toList()
+                val insp = withContext(Dispatchers.IO) {
+                    XlsxEngine.readSheetInspection(bytes, sheetName, startRow, rules)
                 }
+                val summary = XlsxEngine.formatColumnGroups(insp.columnGroups)
                 _uiState.update { state ->
-                    state.copy(selectedWorkbook = state.selectedWorkbook?.copy(detectedIds = ids))
+                    state.copy(
+                        selectedWorkbook = state.selectedWorkbook?.copy(
+                            detectedIds = insp.rowById.keys.toList(),
+                            detectedGroupSummary = summary,
+                        )
+                    )
                 }
             } catch (_: Exception) {
-                // Keep UI calm while user is mid-edit on sheet name or start row
+                // Keep UI calm while user edits sheet name or start row
             }
         }
     }

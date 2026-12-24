@@ -8,6 +8,11 @@ enum class ProcessMode(val label: String) {
     MANUAL("Manual ID"),
 }
 
+enum class FitMode(val label: String) {
+    FIT("Fit (Proporsional)"),
+    FILL_CROP("Fill / Crop"),
+}
+
 enum class AppDestination(val label: String) {
     PROCESS("Proses"),
     LOGS("Log & Hasil"),
@@ -28,18 +33,106 @@ data class LogEntry(
     val message: String,
 )
 
+enum class AssetProfile(
+    val key: String,
+    val label: String,
+    val defaultSheet: String,
+    val defaultKeywords: Map<String, List<String>>,
+) {
+    TIANG_6M(
+        key = "TIANG 6m",
+        label = "TIANG 6m",
+        defaultSheet = "PHOTO TIANG 6m",
+        defaultKeywords = mapOf(
+            "aksesoris" to listOf("aksesoris", "acc", "asesoris"),
+            "label" to listOf("label", "label tiang", "label_tiang", "label-tiang"),
+            "pondasi" to listOf("pondasi", "fondasi"),
+            "full" to listOf("full", "keseluruhan", "full_keseluruhan", "full-keseluruhan"),
+        ),
+    ),
+    TIANG_7M(
+        key = "TIANG 7m",
+        label = "TIANG 7m",
+        defaultSheet = "FOTO TIANG 7m",
+        defaultKeywords = mapOf(
+            "aksesoris" to listOf("aksesoris", "acc", "asesoris"),
+            "label" to listOf("label", "label tiang", "label_tiang", "label-tiang"),
+            "pondasi" to listOf("pondasi", "fondasi"),
+            "full" to listOf("full", "keseluruhan", "full_keseluruhan", "full-keseluruhan"),
+        ),
+    ),
+    TIANG_8M(
+        key = "TIANG 8m",
+        label = "TIANG 8m",
+        defaultSheet = "FOTO TIANG 8m",
+        defaultKeywords = mapOf(
+            "aksesoris" to listOf("aksesoris", "acc", "asesoris"),
+            "label" to listOf("label", "label tiang", "label_tiang", "label-tiang"),
+            "pondasi" to listOf("pondasi", "fondasi"),
+            "full" to listOf("full", "keseluruhan", "full_keseluruhan", "full-keseluruhan"),
+        ),
+    ),
+    TIANG_9M(
+        key = "TIANG 9m",
+        label = "TIANG 9m",
+        defaultSheet = "FOTO TIANG 9m",
+        defaultKeywords = mapOf(
+            "aksesoris" to listOf("aksesoris", "acc", "asesoris"),
+            "label" to listOf("label", "label tiang", "label_tiang", "label-tiang"),
+            "pondasi" to listOf("pondasi", "fondasi"),
+            "full" to listOf("full", "keseluruhan", "full_keseluruhan", "full-keseluruhan"),
+        ),
+    ),
+    ODC(
+        key = "ODC",
+        label = "ODC",
+        defaultSheet = "FOTO ODC",
+        defaultKeywords = mapOf(
+            "aksesoris" to listOf("dalam", "port", "splitter", "panel", "aksesoris"),
+            "label" to listOf("label", "qr", "id", "nama"),
+            "pondasi" to listOf("pondasi", "pedestal", "bawah", "mounting"),
+            "full" to listOf("full", "luar", "keseluruhan", "site", "lokasi"),
+        ),
+    ),
+    ODP(
+        key = "ODP",
+        label = "ODP",
+        defaultSheet = "FOTO ODP",
+        defaultKeywords = mapOf(
+            "aksesoris" to listOf("dalam", "port", "adapter", "splitter", "aksesoris"),
+            "label" to listOf("label", "qr", "id", "nama"),
+            "pondasi" to listOf("tiang", "klem", "mounting", "pondasi"),
+            "full" to listOf("full", "luar", "keseluruhan", "site", "lokasi"),
+        ),
+    );
+
+    fun toColumnRules(): List<ColumnRule> = listOf(
+        ColumnRule("B", "Aksesoris", defaultKeywords["aksesoris"].orEmpty(), categoryKey = "aksesoris"),
+        ColumnRule("C", "Label", defaultKeywords["label"].orEmpty(), categoryKey = "label"),
+        ColumnRule("D", "Pondasi", defaultKeywords["pondasi"].orEmpty(), categoryKey = "pondasi"),
+        ColumnRule("E", "Full", defaultKeywords["full"].orEmpty(), categoryKey = "full"),
+    )
+}
+
 data class ColumnRule(
     val columnLetter: String,
     val title: String,
     val keywords: List<String>,
+    val categoryKey: String = "",
 ) {
+    val resolvedCategory: String
+        get() = categoryKey.ifBlank {
+            when (columnLetter.uppercase()) {
+                "B" -> "aksesoris"
+                "C" -> "label"
+                "D" -> "pondasi"
+                "E" -> "full"
+                else -> title.lowercase().trim()
+            }
+        }
+
     companion object {
-        val DEFAULT_RULES = listOf(
-            ColumnRule("B", "Aksesoris", listOf("aksesoris", "acc")),
-            ColumnRule("C", "Label Tiang", listOf("label", "label tiang", "id tiang")),
-            ColumnRule("D", "Pondasi", listOf("pondasi", "fondasi")),
-            ColumnRule("E", "Full Keseluruhan", listOf("full", "keseluruhan", "full keseluruhan")),
-        )
+        val DEFAULT_RULES = AssetProfile.TIANG_6M.toColumnRules()
     }
 }
 
@@ -58,9 +151,13 @@ enum class ThemeAccent(val label: String) {
 }
 
 data class AppSettings(
-    val defaultSheetName: String = "FOTO TIANG 7m",
+    val assetProfile: AssetProfile = AssetProfile.TIANG_6M,
+    val defaultSheetName: String = AssetProfile.TIANG_6M.defaultSheet,
     val startRow: Int = 10,
-    val jpegQuality: Int = 80,
+    val fitMode: FitMode = FitMode.FIT,
+    val jpegQuality: Int = 72,
+    val maxPhotoKb: Int = 90,
+    val dpiScale: Double = 1.0,
     val fallbackRowHeightPt: Double = 120.0,
     val fallbackColWidthChars: Double = 28.0,
     val autoRotateExif: Boolean = true,
@@ -75,6 +172,7 @@ data class SelectedWorkbook(
     val sizeBytes: Long,
     val sheetNames: List<String>,
     val detectedIds: List<String>,
+    val detectedGroupSummary: String = "",
     val isSample: Boolean = false,
 ) {
     val stem: String
@@ -93,6 +191,10 @@ data class ScannedPhoto(
     val name: String,
     val stem: String,
     val ext: String,
+    val parentName: String,
+    val parentNorm: String,
+    val stemNorm: String,
+    val stemLower: String,
     val lastModified: Long,
     val documentUri: Uri,
 )
@@ -110,6 +212,8 @@ data class ColumnMatchResult(
     val sourceFileName: String? = null,
     val widthPx: Int = 0,
     val heightPx: Int = 0,
+    val sizeBytes: Int = 0,
+    val anchorCell: String? = null,
     val reason: String? = null,
 )
 
@@ -122,7 +226,7 @@ data class RowProcessResult(
     val columns: List<ColumnMatchResult> = emptyList(),
 ) {
     val insertedCount: Int get() = columns.count { it.inserted }
-    val missingCount: Int get() = if (!folderFound) 1 else columns.count { !it.inserted }
+    val missingCount: Int get() = columns.count { !it.inserted }.let { if (!folderFound && it == 0) 1 else it }
 }
 
 data class OutputResult(
@@ -148,7 +252,8 @@ data class MainUiState(
     val settings: AppSettings = AppSettings(),
     val selectedWorkbook: SelectedWorkbook? = null,
     val selectedFolder: FolderScanSummary? = null,
-    val sheetName: String = "FOTO TIANG 7m",
+    val assetProfile: AssetProfile = AssetProfile.TIANG_6M,
+    val sheetName: String = AssetProfile.TIANG_6M.defaultSheet,
     val startRowInput: String = "10",
     val mode: ProcessMode = ProcessMode.BATCH,
     val manualIdsInput: String = "",

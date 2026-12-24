@@ -318,7 +318,7 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 Text(
-                                    text = "Kualitas JPEG",
+                                    text = "Kualitas JPEG Awal",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 Text(
@@ -335,9 +335,45 @@ fun SettingsScreen(
                                 onValueChange = { value ->
                                     onUpdateSettings { it.copy(jpegQuality = value.roundToInt()) }
                                 },
-                                valueRange = 50f..95f,
-                                steps = 8,
+                                valueRange = 45f..95f,
+                                steps = 9,
                                 modifier = Modifier.testTag("jpeg_quality_slider"),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = settings.maxPhotoKb.toString(),
+                                onValueChange = { raw ->
+                                    val v = raw.filter { it.isDigit() }.toIntOrNull()
+                                    if (v != null && v in 15..1024) {
+                                        onUpdateSettings { it.copy(maxPhotoKb = v) }
+                                    }
+                                },
+                                label = { Text("Max KB / Foto") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("max_kb_input"),
+                            )
+                            OutlinedTextField(
+                                value = String.format(java.util.Locale.US, "%.1f", settings.dpiScale),
+                                onValueChange = { raw ->
+                                    val v = raw.replace(',', '.').toDoubleOrNull()
+                                    if (v != null && v in 0.5..2.0) {
+                                        onUpdateSettings { it.copy(dpiScale = v) }
+                                    }
+                                },
+                                label = { Text("Scale (0.5–2.0)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("dpi_scale_input"),
                             )
                         }
 

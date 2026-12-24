@@ -44,6 +44,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -73,6 +74,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.PoleLogic
+import com.example.model.AssetProfile
+import com.example.model.FitMode
 import com.example.model.JobStatus
 import com.example.model.MainUiState
 import com.example.model.OutputResult
@@ -90,6 +93,8 @@ fun ProcessScreen(
     onPickExcel: () -> Unit,
     onCreateSampleTemplate: () -> Unit,
     onPickFolder: () -> Unit,
+    onAssetProfileChange: (AssetProfile) -> Unit,
+    onFitModeChange: (FitMode) -> Unit,
     onSheetNameChange: (String) -> Unit,
     onStartRowChange: (String) -> Unit,
     onModeChange: (ProcessMode) -> Unit,
@@ -122,7 +127,7 @@ fun ProcessScreen(
             item {
                 HeroBannerHeader(
                     jobStatus = uiState.jobStatus,
-                    subtitle = stringResource(R.string.app_subtitle),
+                    subtitle = "FTTH v5 • 1 File Output .xlsx",
                     themeAccent = uiState.settings.themeAccent,
                     onCycleTheme = onCycleTheme,
                 )
@@ -173,9 +178,7 @@ fun ProcessScreen(
                                     containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
-                                MonoChip(
-                                    text = "${wb.sheetNames.size} sheet",
-                                )
+                                MonoChip(text = "${wb.sheetNames.size} sheet")
                                 MonoChip(
                                     text = "${wb.detectedIds.size} ID",
                                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -188,6 +191,13 @@ fun ProcessScreen(
                                         contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                                     )
                                 }
+                            }
+                            if (wb.detectedGroupSummary.isNotBlank()) {
+                                Text(
+                                    text = "Mapping: ${wb.detectedGroupSummary}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
 
@@ -276,12 +286,12 @@ fun ProcessScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 MonoChip(
-                                    text = "${folder.subfolderCount} folder ID",
+                                    text = "${folder.totalPhotoCount} foto terindeks",
                                     containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                 )
                                 MonoChip(
-                                    text = "${folder.totalPhotoCount} foto",
+                                    text = "${folder.subfolderCount} subfolder",
                                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 )
@@ -326,22 +336,37 @@ fun ProcessScreen(
                 }
             }
 
-            // Step 3: Sheet, Baris Awal, & Mode
+            // Step 3: Profil Aset, Sheet, Fit Mode, Auto-Compress, & Mode Input
             item {
                 var sheetMenuExpanded by remember { mutableStateOf(false) }
                 val availableSheets = uiState.selectedWorkbook?.sheetNames.orEmpty()
 
                 SectionCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             StepBadge(number = "3", completed = uiState.sheetName.isNotBlank())
                             Text(
-                                text = "Konfigurasi & Mode Proses",
+                                text = "Profil Aset & Konfigurasi",
                                 style = MaterialTheme.typography.titleMedium,
                             )
+                        }
+
+                        // Asset profile chips (TIANG 6m..9m, ODC, ODP)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            AssetProfile.entries.forEach { profile ->
+                                FilterChip(
+                                    selected = uiState.assetProfile == profile,
+                                    onClick = { if (!isRunning) onAssetProfileChange(profile) },
+                                    label = { Text(profile.label, maxLines = 1) },
+                                    modifier = Modifier.testTag("asset_${profile.name.lowercase()}"),
+                                )
+                            }
                         }
 
                         Row(
@@ -432,20 +457,43 @@ fun ProcessScreen(
                             )
                         }
 
-                        // Active column mapping summary
+                        // Fit Mode selector (Fit vs Fill/Crop)
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("fit_mode_selector"),
+                        ) {
+                            FitMode.entries.forEachIndexed { idx, fMode ->
+                                SegmentedButton(
+                                    selected = uiState.settings.fitMode == fMode,
+                                    onClick = { if (!isRunning) onFitModeChange(fMode) },
+                                    shape = SegmentedButtonDefaults.itemShape(
+                                        index = idx,
+                                        count = FitMode.entries.size,
+                                    ),
+                                    modifier = Modifier.testTag("fit_mode_${fMode.name.lowercase()}"),
+                                ) {
+                                    Text(fMode.label, maxLines = 1)
+                                }
+                            }
+                        }
+
+                        // Active compression summary chips
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            uiState.settings.columnRules.forEach { rule ->
-                                MonoChip(
-                                    text = "${rule.columnLetter}: ${rule.title}",
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                            MonoChip(text = "Quality: ${uiState.settings.jpegQuality}")
+                            MonoChip(text = "Max: ${uiState.settings.maxPhotoKb} KB")
+                            MonoChip(text = "Scale: ${uiState.settings.dpiScale}×")
+                            MonoChip(
+                                text = "Output: 1 .xlsx",
+                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
                         }
 
+                        // Process mode (Batch vs Manual ID)
                         SingleChoiceSegmentedButtonRow(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -490,9 +538,9 @@ fun ProcessScreen(
                                 ) {
                                     Text(
                                         text = if (detectedIds.isNotEmpty()) {
-                                            "Terdeteksi ${detectedIds.size} ID pada kolom A mulai baris ${uiState.startRowInput.ifBlank { "10" }}:"
+                                            "Terdeteksi ${detectedIds.size} ID mulai baris ${uiState.startRowInput.ifBlank { "10" }} (semua masuk ke 1 file .xlsx):"
                                         } else {
-                                            "Semua ID pada kolom A mulai baris ${uiState.startRowInput.ifBlank { "10" }} akan diproses otomatis."
+                                            "Semua ID mulai baris ${uiState.startRowInput.ifBlank { "10" }} akan diproses ke dalam 1 file .xlsx."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -536,16 +584,11 @@ fun ProcessScreen(
                                         .testTag("manual_ids_input"),
                                 )
                                 if (parsedManualIds.isNotEmpty()) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = "${parsedManualIds.size} ID unik siap:",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                    }
+                                    Text(
+                                        text = "${parsedManualIds.size} ID unik siap:",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
                                     FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -648,14 +691,14 @@ fun ProcessScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = stringResource(R.string.action_run),
+                            text = "Jalankan (Auto-Compress • 1 Output)",
                             style = MaterialTheme.typography.titleSmall,
                         )
                     }
                 }
             }
 
-            // Output Result Card
+            // Single Output Ready Card
             uiState.outputResult?.let { output ->
                 item {
                     OutputReadyCard(
@@ -713,7 +756,7 @@ private fun OutputReadyCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${PoleLogic.formatBytes(output.sizeBytes)} • Sheet '${output.sheetName}' • ${output.finishedAtLabel}",
+                        text = "1 file output • ${PoleLogic.formatBytes(output.sizeBytes)} • Sheet '${output.sheetName}' • ${output.finishedAtLabel}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -787,7 +830,7 @@ private fun OutputReadyCard(
                 ) {
                     Icon(Icons.Rounded.ReceiptLong, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Lihat Log & Detail")
+                    Text("Lihat Detail")
                 }
             }
         }

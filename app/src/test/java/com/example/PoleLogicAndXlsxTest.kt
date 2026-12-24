@@ -5,7 +5,7 @@ import com.example.data.AppendedRowCell
 import com.example.data.PendingCellImage
 import com.example.data.PoleLogic
 import com.example.data.XlsxEngine
-import com.example.model.ColumnRule
+import com.example.model.AssetProfile
 import com.example.model.ScannedFolder
 import com.example.model.ScannedPhoto
 import org.junit.Assert.assertEquals
@@ -20,27 +20,42 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class PoleLogicAndXlsxTest {
-    @Test
-    fun parseManualIds_splitsDeduplicatesAndTrims() {
-        val parsed = PoleLogic.parseManualIds("  T01, T02;\nT03   T01\tT04, ")
-        assertEquals(listOf("T01", "T02", "T03", "T04"), parsed)
+    private fun photo(name: String, parent: String, mtime: Long, uriSuffix: String): ScannedPhoto {
+        val stem = name.substringBeforeLast('.')
+        val ext = name.substringAfterLast('.')
+        return ScannedPhoto(
+            name = name,
+            stem = stem,
+            ext = ext,
+            parentName = parent,
+            parentNorm = PoleLogic.normId(parent),
+            stemNorm = PoleLogic.normId(stem),
+            stemLower = stem.lowercase(),
+            lastModified = mtime,
+            documentUri = Uri.parse("content://test/$uriSuffix"),
+        )
     }
 
     @Test
-    fun computeTargetMaxPx_matchesPythonFormula() {
-        // row_h_pt = 120 -> (120 - 8) / 0.75 = 149.33 -> 149
-        // col_w_chars = 28 -> 28 * 7.2 = 201.6 -> 202
-        val (w, h) = PoleLogic.computeTargetMaxPx(120.0, 28.0)
-        assertEquals(202, w)
-        assertEquals(149, h)
-
-        val (minW, minH) = PoleLogic.computeTargetMaxPx(5.0, 2.0)
-        assertEquals(40, minW)
-        assertEquals(40, minH)
+    fun normId_and_parseManualIds_workCorrectly() {
+        assertEquals("t001a", PoleLogic.normId("T-001 _A"))
+        assertEquals(
+            listOf("T01", "T02", "T03", "T04"),
+            PoleLogic.parseManualIds("  T01, T02;\nT03   T01\tT04, "),
+        )
     }
 
     @Test
-    fun fitInside_preservesAspectAndDoesNotUpscale() {
+    fun computeTargetMaxPx_matchesFtthV5Formula() {
+        // wChar = 28 -> totalW = 28 * 7 + 5 = 201 -> 201 - 12 = 189
+        // hPt = 120 -> totalH = 120 * 96 / 72 = 160 -> 160 - 12 = 148
+        val (w, h) = PoleLogic.computeTargetMaxPx(120.0, 28.0, padPx = 6, dpiScale = 1.0)
+        assertEquals(189, w)
+        assertEquals(148, h)
+    }
+
+    @Test
+    fun fitInside_preservesAspectAndNeverUpscales() {
         assertEquals(100 to 80, PoleLogic.fitInside(100, 80, 200, 150))
         val (w, h) = PoleLogic.fitInside(4000, 2000, 200, 150)
         assertEquals(200, w)
@@ -48,94 +63,106 @@ class PoleLogicAndXlsxTest {
     }
 
     @Test
-    fun columnLetterConversion_roundTrips() {
-        assertEquals(0, PoleLogic.columnLetterToIndex("A"))
-        assertEquals(1, PoleLogic.columnLetterToIndex("B"))
-        assertEquals(4, PoleLogic.columnLetterToIndex("E"))
-        assertEquals("A", PoleLogic.indexToColumnLetter(0))
-        assertEquals("E", PoleLogic.indexToColumnLetter(4))
-        assertEquals("AA", PoleLogic.indexToColumnLetter(26))
-    }
-
-    @Test
-    fun findFolderAndBestPhoto_prefersExactThenSubstringAndNewestMtime() {
-        val f1 = ScannedFolder("TIANG_T001_SITE_A", Uri.EMPTY, emptyList())
-        val f2 = ScannedFolder(
-            "T001",
-            Uri.EMPTY,
-            listOf(
-                ScannedPhoto("acc_old.jpg", "acc_old", "jpg", 100L, Uri.EMPTY),
-                ScannedPhoto("aksesoris_new.jpg", "aksesoris_new", "jpg", 500L, Uri.EMPTY),
-                ScannedPhoto("notes.txt", "notes", "txt", 999L, Uri.EMPTY),
-            ),
+    fun indexedMatcher_matchesAllFourCategoriesCleanlyWithoutDuplicates() {
+        val index = listOf(
+            photo("aksesoris_01.jpg", "T-001", 100L, "1"),
+            photo("label_tiang.jpg", "T-001", 200L, "2"),
+            photo("pondasi_baru.jpg", "T-001", 300L, "3"),
+            photo("full_keseluruhan.jpg", "T-001", 400L, "4"),
+            photo("aksesoris_old.jpg", "T-001", 50L, "5"),
         )
-        assertEquals("T001", PoleLogic.findFolderMatch(listOf(f1, f2), "T001")?.name)
-        assertEquals("TIANG_T001_SITE_A", PoleLogic.findFolderMatch(listOf(f1), "t001")?.name)
-        assertNull(PoleLogic.findFolderMatch(listOf(f1, f2), "ZZZ999"))
+        val kw = AssetProfile.TIANG_6M.defaultKeywords
+        val used = HashSet<String>()
 
-        val best = PoleLogic.chooseBestPhoto(f2.photos, ColumnRule.DEFAULT_RULES.first().keywords)
-        assertNotNull(best)
-        assertEquals("aksesoris_new.jpg", best?.name)
+        val p1 = PoleLogic.chooseBestIndexedPhoto(index, "T001", kw.getValue("aksesoris"), used)
+        assertEquals("aksesoris_01.jpg", p1?.name)
+        used.add(p1!!.documentUri.toString())
+
+        val p2 = PoleLogic.chooseBestIndexedPhoto(index, "T001", kw.getValue("label"), used)
+        assertEquals("label_tiang.jpg", p2?.name)
+        used.add(p2!!.documentUri.toString())
+
+        val p3 = PoleLogic.chooseBestIndexedPhoto(index, "T001", kw.getValue("pondasi"), used)
+        assertEquals("pondasi_baru.jpg", p3?.name)
+        used.add(p3!!.documentUri.toString())
+
+        val p4 = PoleLogic.chooseBestIndexedPhoto(index, "T001", kw.getValue("full"), used)
+        assertEquals("full_keseluruhan.jpg", p4?.name)
     }
 
     @Test
-    fun xlsxEngine_createsTemplateInspectsAppendsAndEmbedsImages() {
+    fun findFolderMatch_normalizesSeparators() {
+        val f1 = ScannedFolder("TIANG-T_001", Uri.EMPTY, emptyList())
+        assertNotNull(PoleLogic.findFolderMatch(listOf(f1), "T001"))
+        assertNull(PoleLogic.findFolderMatch(listOf(f1), "ZZZ999"))
+    }
+
+    @Test
+    fun xlsxEngine_embedsAllFourPhotosCenteredAndReplacesDuplicatesOnRerun() {
         val template = XlsxEngine.createSampleTemplate(
-            sheetName = "FOTO TIANG 7m",
+            sheetName = "PHOTO TIANG 6m",
             startRow = 10,
+            rules = AssetProfile.TIANG_6M.toColumnRules(),
             sampleIds = listOf("T001", "T002"),
         )
-        val preview = XlsxEngine.inspectWorkbook(template, "FOTO TIANG 7m", 10)
-        assertEquals(listOf("FOTO TIANG 7m"), preview.sheetNames)
-        assertEquals("FOTO TIANG 7m", preview.preferredSheetName)
-        assertEquals(listOf("T001", "T002"), preview.detectedIds)
+        val inspection = XlsxEngine.readSheetInspection(template, "PHOTO TIANG 6m", 10)
+        assertEquals(listOf("T001", "T002"), inspection.rowById.keys.toList())
+        assertEquals(1, inspection.columnGroups.size)
+        val cols = inspection.columnGroups.first().columns
+        assertEquals("B", cols["aksesoris"])
+        assertEquals("C", cols["label"])
+        assertEquals("D", cols["pondasi"])
+        assertEquals("E", cols["full"])
 
         val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
-        val updated = XlsxEngine.insertImagesIntoWorkbook(
+        val images = listOf("aksesoris" to "B", "label" to "C", "pondasi" to "D", "full" to "E")
+            .mapIndexed { idx, (cat, colLetter) ->
+                val box = XlsxEngine.getMergedBoxPx(inspection, 10, colLetter)
+                PendingCellImage(
+                    anchorRow1Based = box.anchorRow1Based,
+                    anchorCol0Based = box.anchorCol0Based,
+                    anchorCellRef = box.anchorCell,
+                    jpegBytes = fakeJpeg,
+                    displayWidthPx = 150,
+                    displayHeightPx = 112,
+                    colOffsetPx = PoleLogic.computeCenteredOffsetPx(box.totalWidthPx, 150),
+                    rowOffsetPx = PoleLogic.computeCenteredOffsetPx(box.totalHeightPx, 112),
+                    imageName = "T001_${cat}_${idx + 1}.jpg",
+                )
+            }
+
+        val firstOut = XlsxEngine.insertImagesIntoWorkbook(
             originalBytes = template,
-            sheetName = "FOTO TIANG 7m",
-            appendedRows = listOf(AppendedRowCell(12, "T999")),
-            images = listOf(
-                PendingCellImage(
-                    rowNumber = 10,
-                    columnIndex = 1,
-                    jpegBytes = fakeJpeg,
-                    widthPx = 180,
-                    heightPx = 135,
-                    imageName = "T001_B.jpg",
-                ),
-                PendingCellImage(
-                    rowNumber = 12,
-                    columnIndex = 2,
-                    jpegBytes = fakeJpeg,
-                    widthPx = 180,
-                    heightPx = 135,
-                    imageName = "T999_C.jpg",
-                ),
-            ),
+            sheetName = "PHOTO TIANG 6m",
+            appendedRows = listOf(AppendedRowCell(12, 0, "T999")),
+            images = images,
             defaultRowHeightPt = 120.0,
         )
 
-        val entries = XlsxEngine.readZipEntries(updated)
-        assertTrue(entries.containsKey("xl/drawings/drawing1.xml"))
-        assertTrue(entries.containsKey("xl/drawings/_rels/drawing1.xml.rels"))
-        assertTrue(entries.containsKey("xl/worksheets/_rels/sheet1.xml.rels"))
-        assertTrue(entries.containsKey("xl/media/foto_tiang_1.jpg"))
-        assertTrue(entries.containsKey("xl/media/foto_tiang_2.jpg"))
+        val entries1 = XlsxEngine.readZipEntries(firstOut)
+        val drawing1 = entries1.getValue("xl/drawings/drawing1.xml").toString(Charsets.UTF_8)
+        assertEquals(4, Regex("<xdr:oneCellAnchor>").findAll(drawing1).count())
+        assertTrue(drawing1.contains("T001_aksesoris_1.jpg"))
+        assertTrue(drawing1.contains("T001_label_2.jpg"))
+        assertTrue(drawing1.contains("T001_pondasi_3.jpg"))
+        assertTrue(drawing1.contains("T001_full_4.jpg"))
 
-        val drawingXml = entries.getValue("xl/drawings/drawing1.xml").toString(Charsets.UTF_8)
-        assertTrue(drawingXml.contains("oneCellAnchor"))
-        assertTrue(drawingXml.contains("T001_B.jpg"))
-        assertTrue(drawingXml.contains("T999_C.jpg"))
+        // Verify exact same centered offsets across all 4 equal-width columns (B, C, D, E)
+        val colOffs = Regex("<xdr:colOff>(\\d+)</xdr:colOff>").findAll(drawing1).map { it.groupValues[1] }.toList()
+        val rowOffs = Regex("<xdr:rowOff>(\\d+)</xdr:rowOff>").findAll(drawing1).map { it.groupValues[1] }.toList()
+        assertEquals(4, colOffs.size)
+        assertEquals(1, colOffs.toSet().size)
+        assertEquals(1, rowOffs.toSet().size)
 
-        val sheetXml = entries.getValue("xl/worksheets/sheet1.xml").toString(Charsets.UTF_8)
-        assertTrue(sheetXml.contains("<drawing"))
-
-        val contentTypes = entries.getValue("[Content_Types].xml").toString(Charsets.UTF_8)
-        assertTrue(contentTypes.contains("drawing+xml"))
-        assertTrue(contentTypes.contains("image/jpeg"))
-
-        val reInspected = XlsxEngine.inspectWorkbook(updated, "FOTO TIANG 7m", 10)
-        assertEquals(listOf("T001", "T002", "T999"), reInspected.detectedIds)
+        // Re-running on same anchor replaces instead of stacking duplicates
+        val secondOut = XlsxEngine.insertImagesIntoWorkbook(
+            originalBytes = firstOut,
+            sheetName = "PHOTO TIANG 6m",
+            appendedRows = emptyList(),
+            images = images,
+            defaultRowHeightPt = 120.0,
+        )
+        val drawing2 = XlsxEngine.readZipEntries(secondOut).getValue("xl/drawings/drawing1.xml").toString(Charsets.UTF_8)
+        assertEquals(4, Regex("<xdr:oneCellAnchor>").findAll(drawing2).count())
     }
 }

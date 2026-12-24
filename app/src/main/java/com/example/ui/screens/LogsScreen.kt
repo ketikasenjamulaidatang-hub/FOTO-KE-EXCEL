@@ -340,7 +340,9 @@ private fun RowResultCard(result: RowProcessResult) {
                             MaterialTheme.colorScheme.onTertiaryContainer
                         }
                         val detail = if (col.inserted) {
-                            "${col.columnLetter}: OK (${col.widthPx}×${col.heightPx})"
+                            val cellLabel = col.anchorCell ?: col.columnLetter
+                            val kbLabel = if (col.sizeBytes > 0) " • ${PoleLogic.formatBytes(col.sizeBytes.toLong())}" else ""
+                            "$cellLabel: OK (${col.widthPx}×${col.heightPx}$kbLabel)"
                         } else {
                             "${col.columnLetter}: MISS"
                         }

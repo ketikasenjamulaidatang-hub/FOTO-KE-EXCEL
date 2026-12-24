@@ -6,9 +6,16 @@ import android.provider.DocumentsContract
 import com.example.model.ScannedFolder
 import com.example.model.ScannedPhoto
 
+data class IndexedFolderScan(
+    val folderName: String,
+    val folders: List<ScannedFolder>,
+    val allPhotos: List<ScannedPhoto>,
+)
+
 /**
- * Fast zero-permission SAF directory traversal using DocumentsContract directly
- * (avoids DocumentFile per-property IPC overhead on folders with hundreds of pole photos).
+ * Fast zero-permission SAF directory traversal using DocumentsContract directly.
+ * Indexes ALL image files recursively (both inside subfolders AND directly in root),
+ * mirroring Python `index_photos(root)`.
  */
 object DocumentScanner {
     private val PROJECTION = arrayOf(
@@ -36,22 +43,6 @@ object DocumentScanner {
         } ?: uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "File"
     }
 
-    fun queryFileSize(contentResolver: ContentResolver, uri: Uri): Long {
-        return try {
-            contentResolver.query(
-                uri,
-                arrayOf(DocumentsContract.Document.COLUMN_SIZE),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else 0L
-            } ?: 0L
-        } catch (_: Exception) {
-            0L
-        }
-    }
-
     fun queryTreeDisplayName(contentResolver: ContentResolver, treeUri: Uri): String {
         return try {
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -71,42 +62,68 @@ object DocumentScanner {
     }
 
     /**
-     * Scans immediate child directories as pole ID folders and collects all image files
-     * recursively inside each pole folder (mirroring `folder.rglob("*")` in the Python script).
+     * Scans immediate child folders AND recursively indexes every photo (including loose photos
+     * directly inside the root folder) so `normId` matching works for any folder structure.
      */
-    fun scanPoleFolders(contentResolver: ContentResolver, treeUri: Uri): List<ScannedFolder> {
+    fun scanAndIndexTree(contentResolver: ContentResolver, treeUri: Uri): IndexedFolderScan {
+        val rootName = queryTreeDisplayName(contentResolver, treeUri)
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val result = ArrayList<ScannedFolder>()
-        val rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+        val folders = ArrayList<ScannedFolder>()
+        val allPhotos = ArrayList<ScannedPhoto>()
 
+        val rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
         contentResolver.query(rootChildrenUri, PROJECTION, null, null, null)?.use { cursor ->
             val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
             while (cursor.moveToNext()) {
                 val childId = cursor.getString(idIdx) ?: continue
                 val childName = cursor.getString(nameIdx) ?: continue
                 val mime = cursor.getString(mimeIdx) ?: ""
                 if (mime == DIR_MIME) {
-                    val photos = ArrayList<ScannedPhoto>()
-                    collectPhotosRecursive(contentResolver, treeUri, childId, photos, depth = 0)
+                    val subPhotos = ArrayList<ScannedPhoto>()
+                    collectPhotosRecursive(contentResolver, treeUri, childId, childName, subPhotos, depth = 0)
                     val folderUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                    result.add(ScannedFolder(name = childName, uri = folderUri, photos = photos))
+                    folders.add(ScannedFolder(name = childName, uri = folderUri, photos = subPhotos))
+                    allPhotos.addAll(subPhotos)
+                } else {
+                    val ext = childName.substringAfterLast('.', "").lowercase()
+                    if (ext in PoleLogic.SUPPORTED_EXTENSIONS) {
+                        val stem = childName.substringBeforeLast('.', childName)
+                        val mod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                        allPhotos.add(
+                            ScannedPhoto(
+                                name = childName,
+                                stem = stem,
+                                ext = ext,
+                                parentName = rootName,
+                                parentNorm = PoleLogic.normId(rootName),
+                                stemNorm = PoleLogic.normId(stem),
+                                stemLower = stem.lowercase(),
+                                lastModified = mod,
+                                documentUri = docUri,
+                            )
+                        )
+                    }
                 }
             }
         }
-        result.sortBy { it.name.lowercase() }
-        return result
+        folders.sortBy { it.name.lowercase() }
+        return IndexedFolderScan(folderName = rootName, folders = folders, allPhotos = allPhotos)
     }
 
     private fun collectPhotosRecursive(
         contentResolver: ContentResolver,
         treeUri: Uri,
         parentDocId: String,
+        parentName: String,
         outPhotos: MutableList<ScannedPhoto>,
         depth: Int,
     ) {
-        if (depth > 5) return
+        if (depth > 6) return
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         try {
             contentResolver.query(childrenUri, PROJECTION, null, null, null)?.use { cursor ->
@@ -120,7 +137,7 @@ object DocumentScanner {
                     val name = cursor.getString(nameIdx) ?: continue
                     val mime = cursor.getString(mimeIdx) ?: ""
                     if (mime == DIR_MIME) {
-                        collectPhotosRecursive(contentResolver, treeUri, childId, outPhotos, depth + 1)
+                        collectPhotosRecursive(contentResolver, treeUri, childId, name, outPhotos, depth + 1)
                     } else {
                         val ext = name.substringAfterLast('.', "").lowercase()
                         if (ext in PoleLogic.SUPPORTED_EXTENSIONS) {
@@ -132,6 +149,10 @@ object DocumentScanner {
                                     name = name,
                                     stem = stem,
                                     ext = ext,
+                                    parentName = parentName,
+                                    parentNorm = PoleLogic.normId(parentName),
+                                    stemNorm = PoleLogic.normId(stem),
+                                    stemLower = stem.lowercase(),
                                     lastModified = mod,
                                     documentUri = docUri,
                                 )

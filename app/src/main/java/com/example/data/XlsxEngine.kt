@@ -17,33 +17,70 @@ import javax.xml.transform.TransformerFactory
 import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 import kotlin.math.max
+import kotlin.math.roundToInt
+
+data class MergedCellRange(
+    val minRow: Int, // 1-based
+    val maxRow: Int, // 1-based
+    val minCol: Int, // 0-based
+    val maxCol: Int, // 0-based
+) {
+    fun contains(row1Based: Int, col0Based: Int): Boolean =
+        row1Based in minRow..maxRow && col0Based in minCol..maxCol
+}
+
+data class DetectedColumnGroup(
+    val idColIndex: Int, // 0-based
+    val columns: LinkedHashMap<String, String>, // categoryKey -> column letter (e.g., "aksesoris" -> "B")
+)
+
+data class MergedCellBox(
+    val anchorCell: String,
+    val anchorRow1Based: Int,
+    val anchorCol0Based: Int,
+    val boxWidthPx: Int,
+    val boxHeightPx: Int,
+    val totalWidthPx: Double,
+    val totalHeightPx: Double,
+)
 
 data class SheetInspection(
     val sheetName: String,
     val sheetEntryPath: String,
     val rowById: LinkedHashMap<String, Int>,
+    val cellValues: Map<Pair<Int, Int>, String>, // (row1Based, col0Based) -> text
     val maxRow: Int,
+    val maxCol: Int, // 1-based count
     val rowHeightsPt: Map<Int, Double>,
-    val colWidthsChars: Map<Int, Double>, // 0-based column index -> width in chars
+    val colWidthsChars: Map<Int, Double>, // 0-based col -> width in chars
+    val defaultRowHeightPt: Double,
+    val defaultColWidthChars: Double,
+    val mergedRanges: List<MergedCellRange>,
+    val columnGroups: List<DetectedColumnGroup>,
 )
 
 data class WorkbookPreview(
     val sheetNames: List<String>,
     val preferredSheetName: String,
     val detectedIds: List<String>,
+    val columnGroupsSummary: String,
 )
 
 data class PendingCellImage(
-    val rowNumber: Int, // 1-based Excel row
-    val columnIndex: Int, // 0-based Excel column (B=1, C=2, ...)
+    val anchorRow1Based: Int, // 1-based Excel row (top-left of merged range)
+    val anchorCol0Based: Int, // 0-based Excel column (top-left of merged range)
+    val anchorCellRef: String,
     val jpegBytes: ByteArray,
-    val widthPx: Int,
-    val heightPx: Int,
+    val displayWidthPx: Int,
+    val displayHeightPx: Int,
+    val colOffsetPx: Int,
+    val rowOffsetPx: Int,
     val imageName: String,
 )
 
 data class AppendedRowCell(
     val rowNumber: Int,
+    val colIndex0Based: Int,
     val poleId: String,
 )
 
@@ -63,7 +100,8 @@ object XlsxEngine {
     private const val A_NS =
         "http://schemas.openxmlformats.org/drawingml/2006/main"
 
-    private const val CELL_PADDING_PX = 4
+    private val CELL_REF_REGEX = Regex("^([A-Za-z]+)(\\d+)$")
+    private val RANGE_REF_REGEX = Regex("^([A-Za-z]+)(\\d+):([A-Za-z]+)(\\d+)$")
 
     fun readZipEntries(bytes: ByteArray): LinkedHashMap<String, ByteArray> {
         val entries = LinkedHashMap<String, ByteArray>()
@@ -98,6 +136,7 @@ object XlsxEngine {
         xlsxBytes: ByteArray,
         preferredSheet: String,
         startRow: Int,
+        fallbackRules: List<ColumnRule> = ColumnRule.DEFAULT_RULES,
     ): WorkbookPreview {
         val entries = readZipEntries(xlsxBytes)
         val sheetPaths = parseWorkbookSheets(entries)
@@ -109,11 +148,12 @@ object XlsxEngine {
                 names.first { it.equals(preferredSheet, ignoreCase = true) }
             else -> names.first()
         }
-        val inspection = readSheetInspection(entries, chosenSheet, startRow)
+        val inspection = readSheetInspection(entries, chosenSheet, startRow, fallbackRules)
         return WorkbookPreview(
             sheetNames = names,
             preferredSheetName = chosenSheet,
             detectedIds = inspection.rowById.keys.toList(),
+            columnGroupsSummary = formatColumnGroups(inspection.columnGroups),
         )
     }
 
@@ -121,15 +161,74 @@ object XlsxEngine {
         xlsxBytes: ByteArray,
         sheetName: String,
         startRow: Int,
-    ): SheetInspection = readSheetInspection(readZipEntries(xlsxBytes), sheetName, startRow)
+        fallbackRules: List<ColumnRule> = ColumnRule.DEFAULT_RULES,
+    ): SheetInspection = readSheetInspection(readZipEntries(xlsxBytes), sheetName, startRow, fallbackRules)
+
+    fun formatColumnGroups(groups: List<DetectedColumnGroup>): String =
+        groups.joinToString("; ") { group ->
+            val idLetter = PoleLogic.indexToColumnLetter(group.idColIndex)
+            val cols = group.columns.entries.joinToString(", ") { "${it.key}:${it.value}" }
+            "ID $idLetter → $cols"
+        }
+
+    /**
+     * Exact Android equivalent of Python `get_merged_box_px`.
+     * Computes exact Excel cell/merged-range dimensions in pixels and returns the top-left
+     * anchor cell so ALL 4 photos (Aksesoris, Label, Pondasi, Full) align consistently.
+     */
+    fun getMergedBoxPx(
+        inspection: SheetInspection,
+        row1Based: Int,
+        colLetter: String,
+        padPx: Int = PoleLogic.DEFAULT_PAD_PX,
+        dpiScale: Double = 1.0,
+    ): MergedCellBox {
+        val colIdx = max(0, PoleLogic.columnLetterToIndex(colLetter))
+        val merged = inspection.mergedRanges.firstOrNull { it.contains(row1Based, colIdx) }
+        val rStart = merged?.minRow ?: row1Based
+        val rEnd = merged?.maxRow ?: row1Based
+        val cStart = merged?.minCol ?: colIdx
+        val cEnd = merged?.maxCol ?: colIdx
+
+        var totalWPx = 0.0
+        for (c in cStart..cEnd) {
+            val wChar = inspection.colWidthsChars[c]?.takeIf { it > 0.0 }
+                ?: inspection.defaultColWidthChars
+            totalWPx += PoleLogic.colWidthCharsToPx(wChar)
+        }
+
+        var totalHPx = 0.0
+        for (r in rStart..rEnd) {
+            val hPt = inspection.rowHeightsPt[r]?.takeIf { it > 0.0 }
+                ?: inspection.defaultRowHeightPt
+            totalHPx += PoleLogic.rowHeightPtToPx(hPt)
+        }
+
+        val scale = dpiScale.coerceIn(0.5, 2.0)
+        val boxW = max(1, ((totalWPx - padPx * 2) * scale).roundToInt())
+        val boxH = max(1, ((totalHPx - padPx * 2) * scale).roundToInt())
+        val anchorRef = "${PoleLogic.indexToColumnLetter(cStart)}$rStart"
+
+        return MergedCellBox(
+            anchorCell = anchorRef,
+            anchorRow1Based = rStart,
+            anchorCol0Based = cStart,
+            boxWidthPx = boxW,
+            boxHeightPx = boxH,
+            totalWidthPx = totalWPx,
+            totalHeightPx = totalHPx,
+        )
+    }
 
     private fun readSheetInspection(
         entries: Map<String, ByteArray>,
         sheetName: String,
         startRow: Int,
+        fallbackRules: List<ColumnRule>,
     ): SheetInspection {
         val sheetPaths = parseWorkbookSheets(entries)
         val actualKey = sheetPaths.keys.firstOrNull { it == sheetName }
+            ?: sheetPaths.keys.firstOrNull { it.equals(sheetName, ignoreCase = true) }
             ?: throw IllegalArgumentException("Sheet '$sheetName' tidak ditemukan.")
         val sheetPath = sheetPaths.getValue(actualKey)
         val sheetBytes = entries[sheetPath]
@@ -139,21 +238,52 @@ object XlsxEngine {
         val doc = parseXml(sheetBytes)
         val root = doc.documentElement
 
+        // Sheet defaults
+        val sheetFormat = findFirstChildElement(root, "sheetFormatPr")
+        val defaultColWidth = sheetFormat?.getAttribute("defaultColWidth")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 8.43
+        val defaultRowHeight = sheetFormat?.getAttribute("defaultRowHeight")?.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 15.0
+
+        // Column widths
         val colWidths = HashMap<Int, Double>()
         val colsNodes = root.getElementsByTagNameNS("*", "col")
         for (i in 0 until colsNodes.length) {
             val col = colsNodes.item(i) as? Element ?: continue
             val minIdx = col.getAttribute("min").toIntOrNull() ?: continue
             val maxIdx = col.getAttribute("max").toIntOrNull() ?: minIdx
-            val width = col.getAttribute("width").toDoubleOrNull() ?: continue
+            val width = col.getAttribute("width").toDoubleOrNull()?.takeIf { it > 0.0 } ?: continue
             for (c in minIdx..maxIdx) {
                 colWidths[c - 1] = width
             }
         }
 
+        // Merged ranges
+        val mergedRanges = ArrayList<MergedCellRange>()
+        val mergeNodes = root.getElementsByTagNameNS("*", "mergeCell")
+        for (i in 0 until mergeNodes.length) {
+            val el = mergeNodes.item(i) as? Element ?: continue
+            val ref = el.getAttribute("ref")
+            val m = RANGE_REF_REGEX.matchEntire(ref) ?: continue
+            val c1 = PoleLogic.columnLetterToIndex(m.groupValues[1])
+            val r1 = m.groupValues[2].toIntOrNull() ?: continue
+            val c2 = PoleLogic.columnLetterToIndex(m.groupValues[3])
+            val r2 = m.groupValues[4].toIntOrNull() ?: continue
+            if (c1 >= 0 && c2 >= 0) {
+                mergedRanges.add(
+                    MergedCellRange(
+                        minRow = minOf(r1, r2),
+                        maxRow = maxOf(r1, r2),
+                        minCol = minOf(c1, c2),
+                        maxCol = maxOf(c1, c2),
+                    )
+                )
+            }
+        }
+
+        // Row heights & cell text index
         val rowHeights = HashMap<Int, Double>()
-        val rowById = LinkedHashMap<String, Int>()
+        val cellValues = HashMap<Pair<Int, Int>, String>()
         var maxRow = 0
+        var maxCol = 1
 
         val rowNodes = root.getElementsByTagNameNS("*", "row")
         for (i in 0 until rowNodes.length) {
@@ -166,11 +296,36 @@ object XlsxEngine {
                 rowHeights[rNum] = ht
             }
 
-            if (rNum >= startRow) {
-                val cellVal = readCellValueAtColumn(rowEl, "A", rNum, sharedStrings)
-                val trimmed = cellVal.trim()
-                if (trimmed.isNotEmpty() && !rowById.containsKey(trimmed)) {
-                    rowById[trimmed] = rNum
+            for (cell in childElements(rowEl)) {
+                if (cell.localName != "c") continue
+                val ref = cell.getAttribute("r")
+                val m = CELL_REF_REGEX.matchEntire(ref) ?: continue
+                val colIdx = PoleLogic.columnLetterToIndex(m.groupValues[1])
+                if (colIdx < 0) continue
+                if (colIdx + 1 > maxCol) maxCol = colIdx + 1
+                val txt = readCellText(cell, sharedStrings).trim()
+                if (txt.isNotEmpty()) {
+                    cellValues[rNum to colIdx] = txt
+                }
+            }
+        }
+
+        // Auto-detect side-by-side column groups (mirroring Python detect_column_groups)
+        val columnGroups = detectColumnGroups(
+            cellValues = cellValues,
+            maxRow = maxRow,
+            maxCol = maxCol,
+            startRow = startRow,
+            fallbackRules = fallbackRules,
+        )
+
+        // Collect all unique IDs across detected ID columns (for preview counts)
+        val rowById = LinkedHashMap<String, Int>()
+        for (group in columnGroups) {
+            for (r in startRow..maxRow) {
+                val value = cellValues[r to group.idColIndex]?.trim().orEmpty()
+                if (value.isNotEmpty() && !rowById.containsKey(value)) {
+                    rowById[value] = r
                 }
             }
         }
@@ -179,16 +334,115 @@ object XlsxEngine {
             sheetName = actualKey,
             sheetEntryPath = sheetPath,
             rowById = rowById,
+            cellValues = cellValues,
             maxRow = maxRow,
+            maxCol = maxCol,
             rowHeightsPt = rowHeights,
             colWidthsChars = colWidths,
+            defaultRowHeightPt = defaultRowHeight,
+            defaultColWidthChars = defaultColWidth,
+            mergedRanges = mergedRanges,
+            columnGroups = columnGroups,
         )
     }
 
+    private fun detectColumnGroups(
+        cellValues: Map<Pair<Int, Int>, String>,
+        maxRow: Int,
+        maxCol: Int,
+        startRow: Int,
+        fallbackRules: List<ColumnRule>,
+    ): List<DetectedColumnGroup> {
+        val searchRows = linkedSetOf(6, 7, 8, 9, 10)
+        if (startRow > 1) {
+            for (r in max(1, startRow - 4) until startRow) {
+                searchRows.add(r)
+            }
+        }
+
+        data class HeaderCell(val row: Int, val col: Int, val value: String)
+
+        val headers = ArrayList<HeaderCell>()
+        for (r in searchRows.sorted()) {
+            if (r > maxRow) continue
+            for (c in 0 until maxCol) {
+                val value = cellValues[r to c]?.trim()?.lowercase().orEmpty()
+                if (value.isNotEmpty()) {
+                    headers.add(HeaderCell(r, c, value))
+                }
+            }
+        }
+
+        val idCols = headers
+            .filter { PoleLogic.normId(it.value) == "idtiang" }
+            .map { it.col }
+            .distinct()
+            .sorted()
+
+        if (idCols.isEmpty()) {
+            val cols = LinkedHashMap<String, String>()
+            for (h in headers) {
+                val cat = PoleLogic.categoryForHeader(h.value) ?: continue
+                if (!cols.containsKey(cat)) {
+                    cols[cat] = PoleLogic.indexToColumnLetter(h.col)
+                }
+            }
+            // Fallback to configured rules / standard B..E
+            for (rule in fallbackRules) {
+                val cat = rule.resolvedCategory
+                cols.putIfAbsent(cat, rule.columnLetter.uppercase())
+            }
+            val defaults = linkedMapOf(
+                "aksesoris" to "B",
+                "label" to "C",
+                "pondasi" to "D",
+                "full" to "E",
+            )
+            for ((cat, col) in defaults) {
+                cols.putIfAbsent(cat, col)
+            }
+            return listOf(DetectedColumnGroup(idColIndex = 0, columns = orderedCategoryMap(cols)))
+        }
+
+        val groups = ArrayList<DetectedColumnGroup>()
+        for ((index, idCol) in idCols.withIndex()) {
+            val endCol = if (index + 1 < idCols.size) idCols[index + 1] else maxCol
+            val bestByCategory = HashMap<String, Pair<Int, Int>>() // cat -> (row, col)
+            for (h in headers) {
+                if (h.col <= idCol || h.col >= endCol) continue
+                val cat = PoleLogic.categoryForHeader(h.value) ?: continue
+                val current = bestByCategory[cat]
+                if (current == null || h.row > current.first) {
+                    bestByCategory[cat] = h.row to h.col
+                }
+            }
+            val mapped = LinkedHashMap<String, String>()
+            for ((cat, pair) in bestByCategory) {
+                mapped[cat] = PoleLogic.indexToColumnLetter(pair.second)
+            }
+            groups.add(DetectedColumnGroup(idColIndex = idCol, columns = orderedCategoryMap(mapped)))
+        }
+        return groups
+    }
+
+    private fun orderedCategoryMap(raw: Map<String, String>): LinkedHashMap<String, String> {
+        val ordered = LinkedHashMap<String, String>()
+        val preferredOrder = listOf("aksesoris", "label", "pondasi", "full")
+        for (cat in preferredOrder) {
+            raw[cat]?.let { ordered[cat] = it }
+        }
+        for ((cat, col) in raw) {
+            ordered.putIfAbsent(cat, col)
+        }
+        return ordered
+    }
+
     /**
-     * Inserts resized JPEG images and optional appended manual ID rows directly into
-     * the target worksheet of an existing `.xlsx` archive while keeping all other
-     * sheets, styles, borders, formulas, and existing drawings intact.
+     * Inserts resized JPEG images and optional appended manual ID rows into ONE single
+     * `.xlsx` workbook while:
+     * - Removing any prior image anchored at the same cell (no duplicates on re-run).
+     * - Using consistent centered `oneCellAnchor` coordinates for ALL 4 photos.
+     * - Preserving all other sheets, styles, borders, formulas, and merged cells.
      */
     fun insertImagesIntoWorkbook(
         originalBytes: ByteArray,
@@ -199,15 +453,17 @@ object XlsxEngine {
     ): ByteArray {
         val entries = readZipEntries(originalBytes)
         val sheetPaths = parseWorkbookSheets(entries)
-        val sheetPath = sheetPaths[sheetName]
+        val actualKey = sheetPaths.keys.firstOrNull { it == sheetName }
+            ?: sheetPaths.keys.firstOrNull { it.equals(sheetName, ignoreCase = true) }
             ?: throw IllegalArgumentException("Sheet '$sheetName' tidak ditemukan.")
+        val sheetPath = sheetPaths.getValue(actualKey)
         val sheetBytes = entries[sheetPath]
             ?: throw IllegalArgumentException("Data XML sheet '$sheetName' tidak ditemukan.")
 
         val sheetDoc = parseXml(sheetBytes)
         val root = sheetDoc.documentElement
 
-        // 1. Append any missing manual IDs to column A
+        // 1. Append any missing manual IDs to the target ID column
         if (appendedRows.isNotEmpty()) {
             val sheetData = findFirstChildElement(root, "sheetData")
                 ?: sheetDoc.createElementNS(SPREADSHEET_NS, "sheetData").also {
@@ -237,18 +493,18 @@ object XlsxEngine {
                     rowEl.setAttribute("ht", defaultRowHeightPt.toString())
                     rowEl.setAttribute("customHeight", "1")
                 }
-                setInlineStringCell(sheetDoc, rowEl, "A${item.rowNumber}", item.poleId)
+                val colLetter = PoleLogic.indexToColumnLetter(item.colIndex0Based)
+                setInlineStringCellSorted(sheetDoc, rowEl, "$colLetter${item.rowNumber}", item.colIndex0Based, item.poleId)
             }
             updateDimensionMaxRow(root, newMaxRow)
         }
 
-        // 2. Embed images if any were matched
+        // 2. Embed images with deduplication at target anchors
         if (images.isNotEmpty()) {
-            val sheetRelsPath = sheetRelsPathFor(sheetPath)
+            val sheetRelsPath = partRelsPathFor(sheetPath)
             val sheetRelsDoc = entries[sheetRelsPath]?.let { parseXml(it) } ?: createEmptyRelsDoc()
             val sheetRelsRoot = sheetRelsDoc.documentElement
 
-            // Reuse existing drawing if present, otherwise create a new drawing part
             val existingDrawingEl = findFirstChildElement(root, "drawing")
             val existingDrawingRelId = existingDrawingEl?.getAttributeNS(REL_NS, "id")
                 ?.ifBlank { existingDrawingEl.getAttribute("r:id") }
@@ -292,10 +548,18 @@ object XlsxEngine {
 
             val wsDrRoot = drawingDoc.documentElement
             val drawingRelsRoot = drawingRelsDoc.documentElement
+
+            // Remove any existing anchor sitting at the same (col0, row0) as a newly inserted image
+            val replacingCells = images.map { (it.anchorCol0Based) to (it.anchorRow1Based - 1) }.toSet()
+            removeAnchorsAtCells(wsDrRoot, replacingCells)
+
             var nextShapeId = maxExistingShapeId(wsDrRoot) + 1
             var nextMediaNum = nextAvailableNumber(entries.keys, Regex("^xl/media/foto_tiang_(\\d+)\\.(?:jpg|jpeg)$"))
 
-            for (img in images) {
+            // Insert deterministically sorted by (row, col) so XML order matches visual grid 1..4
+            val orderedImages = images.sortedWith(compareBy({ it.anchorRow1Based }, { it.anchorCol0Based }))
+
+            for (img in orderedImages) {
                 val mediaFileName = "foto_tiang_$nextMediaNum.jpg"
                 nextMediaNum++
                 val mediaZipPath = "xl/media/$mediaFileName"
@@ -313,10 +577,12 @@ object XlsxEngine {
                     shapeId = nextShapeId++,
                     name = img.imageName,
                     embedRelId = imgRelId,
-                    rowZeroBased = max(0, img.rowNumber - 1),
-                    colZeroBased = max(0, img.columnIndex),
-                    widthPx = max(1, img.widthPx),
-                    heightPx = max(1, img.heightPx),
+                    rowZeroBased = max(0, img.anchorRow1Based - 1),
+                    colZeroBased = max(0, img.anchorCol0Based),
+                    widthPx = max(1, img.displayWidthPx),
+                    heightPx = max(1, img.displayHeightPx),
+                    colOffsetPx = max(0, img.colOffsetPx),
+                    rowOffsetPx = max(0, img.rowOffsetPx),
                 )
                 wsDrRoot.appendChild(anchor)
             }
@@ -331,10 +597,10 @@ object XlsxEngine {
 
     /**
      * Generates a clean, ready-to-use Excel template workbook with styled header row
-     * and sample pole IDs matching the user's "FOTO TIANG 7m" structure.
+     * and sample pole IDs matching the user's FTTH asset sheet structure.
      */
     fun createSampleTemplate(
-        sheetName: String = "FOTO TIANG 7m",
+        sheetName: String = "PHOTO TIANG 6m",
         startRow: Int = 10,
         rules: List<ColumnRule> = ColumnRule.DEFAULT_RULES,
         sampleIds: List<String> = listOf("T001", "T002", "T003", "T004", "T005"),
@@ -346,7 +612,7 @@ object XlsxEngine {
 
         val colsXml = buildString {
             append("""<col min="1" max="1" width="18" customWidth="1"/>""")
-            rules.forEachIndexed { _, rule ->
+            rules.forEach { rule ->
                 val idx = PoleLogic.columnLetterToIndex(rule.columnLetter)
                 if (idx >= 0) {
                     val colNum = idx + 1
@@ -356,13 +622,11 @@ object XlsxEngine {
         }
 
         val rowsXml = buildString {
-            // Title banner row 1
             if (headerRow >= 2) {
                 append("""<row r="1" ht="28" customHeight="1">""")
                 append("""<c r="A1" t="inlineStr" s="2"><is><t>${escapeXml("LAPORAN DOKUMENTASI - $sheetName")}</t></is></c>""")
                 append("""</row>""")
             }
-            // Header row
             append("""<row r="$headerRow" ht="26" customHeight="1">""")
             append("""<c r="A$headerRow" t="inlineStr" s="1"><is><t>ID TIANG</t></is></c>""")
             rules.forEach { rule ->
@@ -371,7 +635,6 @@ object XlsxEngine {
             }
             append("""</row>""")
 
-            // Data rows
             sampleIds.forEachIndexed { index, id ->
                 val r = startRow + index
                 append("""<row r="$r" ht="120" customHeight="1">""")
@@ -418,12 +681,12 @@ object XlsxEngine {
   <fonts count="3">
     <font><sz val="11"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
-    <font><b/><sz val="14"/><color rgb="FF0E6F4E"/><name val="Calibri"/></font>
+    <font><b/><sz val="14"/><color rgb="FF155E95"/><name val="Calibri"/></font>
   </fonts>
   <fills count="3">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF0E6F4E"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF155E95"/><bgColor indexed="64"/></patternFill></fill>
   </fills>
   <borders count="2">
     <border><left/><right/><top/><bottom/><diagonal/></border>
@@ -458,6 +721,7 @@ object XlsxEngine {
         entries["xl/worksheets/sheet1.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <dimension ref="A1:${lastColLetter}${lastRow}"/>
+  <sheetFormatPr defaultColWidth="12" defaultRowHeight="15"/>
   <cols>$colsXml</cols>
   <sheetData>$rowsXml</sheetData>
   <pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>
@@ -519,51 +783,48 @@ object XlsxEngine {
         return result
     }
 
-    private fun readCellValueAtColumn(
-        rowEl: Element,
-        targetCol: String,
-        rowNum: Int,
-        sharedStrings: List<String>,
-    ): String {
-        val targetRef = "$targetCol$rowNum"
-        for (cell in childElements(rowEl)) {
-            if (cell.localName != "c") continue
-            val ref = cell.getAttribute("r")
-            if (!ref.equals(targetRef, ignoreCase = true)) continue
-            val type = cell.getAttribute("t")
-            return when (type) {
-                "s" -> {
-                    val idx = findFirstChildElement(cell, "v")?.textContent?.trim()?.toIntOrNull()
-                    if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else ""
-                }
-                "inlineStr" -> {
-                    val isEl = findFirstChildElement(cell, "is")
-                    if (isEl != null) {
-                        val tNodes = isEl.getElementsByTagNameNS("*", "t")
-                        buildString {
-                            for (j in 0 until tNodes.length) {
-                                append(tNodes.item(j).textContent ?: "")
-                            }
-                        }
-                    } else {
-                        ""
-                    }
-                }
-                else -> findFirstChildElement(cell, "v")?.textContent ?: ""
+    private fun readCellText(cell: Element, sharedStrings: List<String>): String {
+        val type = cell.getAttribute("t")
+        return when (type) {
+            "s" -> {
+                val idx = findFirstChildElement(cell, "v")?.textContent?.trim()?.toIntOrNull()
+                if (idx != null && idx in sharedStrings.indices) sharedStrings[idx] else ""
             }
+            "inlineStr" -> {
+                val isEl = findFirstChildElement(cell, "is")
+                if (isEl != null) {
+                    val tNodes = isEl.getElementsByTagNameNS("*", "t")
+                    buildString {
+                        for (j in 0 until tNodes.length) {
+                            append(tNodes.item(j).textContent ?: "")
+                        }
+                    }
+                } else {
+                    ""
+                }
+            }
+            else -> findFirstChildElement(cell, "v")?.textContent ?: ""
         }
-        return ""
     }
 
-    private fun setInlineStringCell(doc: Document, rowEl: Element, cellRef: String, value: String) {
-        val existing = childElements(rowEl).firstOrNull {
-            it.localName == "c" && it.getAttribute("r").equals(cellRef, ignoreCase = true)
-        }
+    private fun setInlineStringCellSorted(
+        doc: Document,
+        rowEl: Element,
+        cellRef: String,
+        targetColIdx: Int,
+        value: String,
+    ) {
+        val existingCells = childElements(rowEl).filter { it.localName == "c" }
+        val existing = existingCells.firstOrNull { it.getAttribute("r").equals(cellRef, ignoreCase = true) }
         val cell = existing ?: doc.createElementNS(SPREADSHEET_NS, "c").apply {
             setAttribute("r", cellRef)
-            // Keep cells sorted at front if column A
-            val firstChild = rowEl.firstChild
-            if (firstChild != null) rowEl.insertBefore(this, firstChild) else rowEl.appendChild(this)
+            val insertBefore = existingCells.firstOrNull { c ->
+                val ref = c.getAttribute("r")
+                val m = CELL_REF_REGEX.matchEntire(ref)
+                val cIdx = m?.let { PoleLogic.columnLetterToIndex(it.groupValues[1]) } ?: Int.MAX_VALUE
+                cIdx > targetColIdx
+            }
+            if (insertBefore != null) rowEl.insertBefore(this, insertBefore) else rowEl.appendChild(this)
         }
         while (cell.firstChild != null) cell.removeChild(cell.firstChild)
         cell.setAttribute("t", "inlineStr")
@@ -574,17 +835,31 @@ object XlsxEngine {
         cell.appendChild(isEl)
     }
 
+    private fun removeAnchorsAtCells(wsDrRoot: Element, targetCells: Set<Pair<Int, Int>>) {
+        val toRemove = ArrayList<Element>()
+        for (el in childElements(wsDrRoot)) {
+            if (el.localName != "oneCellAnchor" && el.localName != "twoCellAnchor") continue
+            val fromEl = findFirstChildElement(el, "from") ?: continue
+            val col = findFirstChildElement(fromEl, "col")?.textContent?.trim()?.toIntOrNull() ?: continue
+            val row = findFirstChildElement(fromEl, "row")?.textContent?.trim()?.toIntOrNull() ?: continue
+            if ((col to row) in targetCells) {
+                toRemove.add(el)
+            }
+        }
+        toRemove.forEach { wsDrRoot.removeChild(it) }
+    }
+
     private fun updateDimensionMaxRow(worksheetRoot: Element, newMaxRow: Int) {
         val dimEl = findFirstChildElement(worksheetRoot, "dimension") ?: return
         val ref = dimEl.getAttribute("ref")
-        val regex = Regex("^([A-Z]+\\d+):([A-Z]+)(\\d+)$", RegexOption.IGNORE_CASE)
-        val match = regex.matchEntire(ref)
+        val match = RANGE_REF_REGEX.matchEntire(ref)
         if (match != null) {
-            val start = match.groupValues[1]
-            val endCol = match.groupValues[2]
-            val endRow = match.groupValues[3].toIntOrNull() ?: newMaxRow
+            val startCol = match.groupValues[1]
+            val startRow = match.groupValues[2]
+            val endCol = match.groupValues[3]
+            val endRow = match.groupValues[4].toIntOrNull() ?: newMaxRow
             if (newMaxRow > endRow) {
-                dimEl.setAttribute("ref", "$start:$endCol$newMaxRow")
+                dimEl.setAttribute("ref", "$startCol$startRow:$endCol$newMaxRow")
             }
         }
     }
@@ -608,14 +883,16 @@ object XlsxEngine {
         colZeroBased: Int,
         widthPx: Int,
         heightPx: Int,
+        colOffsetPx: Int,
+        rowOffsetPx: Int,
     ): Element {
         val anchor = doc.createElementNS(XDR_NS, "xdr:oneCellAnchor")
 
         val from = doc.createElementNS(XDR_NS, "xdr:from")
         from.appendChild(textEl(doc, XDR_NS, "xdr:col", colZeroBased.toString()))
-        from.appendChild(textEl(doc, XDR_NS, "xdr:colOff", PoleLogic.pxToEmu(CELL_PADDING_PX).toString()))
+        from.appendChild(textEl(doc, XDR_NS, "xdr:colOff", PoleLogic.pxToEmu(colOffsetPx).toString()))
         from.appendChild(textEl(doc, XDR_NS, "xdr:row", rowZeroBased.toString()))
-        from.appendChild(textEl(doc, XDR_NS, "xdr:rowOff", PoleLogic.pxToEmu(CELL_PADDING_PX).toString()))
+        from.appendChild(textEl(doc, XDR_NS, "xdr:rowOff", PoleLogic.pxToEmu(rowOffsetPx).toString()))
         anchor.appendChild(from)
 
         val ext = doc.createElementNS(XDR_NS, "xdr:ext")
@@ -751,8 +1028,6 @@ object XlsxEngine {
             ?.getAttribute("Target")
             ?.ifBlank { null }
 
-    private fun sheetRelsPathFor(sheetPath: String): String = partRelsPathFor(sheetPath)
-
     private fun partRelsPathFor(partPath: String): String {
         val slash = partPath.lastIndexOf('/')
         return if (slash < 0) "_rels/$partPath.rels"
@@ -804,7 +1079,7 @@ object XlsxEngine {
                 setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
                 setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
             } catch (_: Exception) {
-                // Some Android XML parsers ignore optional features
+                // Ignore unsupported parser flags on older Android runtimes
             }
         }
         return factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))

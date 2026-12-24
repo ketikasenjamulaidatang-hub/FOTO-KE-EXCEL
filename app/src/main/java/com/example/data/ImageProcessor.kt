@@ -6,29 +6,43 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import com.example.model.FitMode
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class ProcessedJpeg(
     val bytes: ByteArray,
-    val widthPx: Int,
-    val heightPx: Int,
+    val displayWidthPx: Int,
+    val displayHeightPx: Int,
 )
 
 object ImageProcessor {
     /**
-     * Loads a photo from a SAF Uri, safely subsamples to avoid OOM on large camera images,
-     * optionally corrects EXIF rotation, fits proportionally inside (maxW, maxH),
-     * and encodes as RGB JPEG with the requested quality (matching Pillow's thumbnail + JPEG save).
+     * Exact Android equivalent of Python `compress_and_fit`:
+     * 1. Reads EXIF orientation BEFORE subsampling and swaps raw dimensions for 90°/270°
+     *    so portrait photos (e.g. pondasi & full tiang) scale identically to photos 1 & 2.
+     * 2. Applies Fit (proportional) or Fill/Crop (center crop to exact boxW x boxH).
+     * 3. Iteratively compresses JPEG starting at `quality` down to `45` (step `-6`), then
+     *    shrinks pixel dimensions if still above `maxBytes` — while preserving the exact
+     *    `displayWidthPx`/`displayHeightPx` box dimensions for Excel rendering so all 4
+     *    photos appear uniformly sized and aligned in Excel!
      */
     fun processToJpeg(
         contentResolver: ContentResolver,
         uri: Uri,
-        maxWidthPx: Int,
-        maxHeightPx: Int,
+        boxWidthPx: Int,
+        boxHeightPx: Int,
+        fitMode: FitMode,
         jpegQuality: Int,
+        maxBytes: Int,
         autoRotateExif: Boolean,
     ): ProcessedJpeg? {
+        val safeBoxW = max(1, boxWidthPx)
+        val safeBoxH = max(1, boxHeightPx)
+
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         contentResolver.openInputStream(uri)?.use { stream ->
             BitmapFactory.decodeStream(stream, null, boundsOpts)
@@ -39,8 +53,10 @@ object ImageProcessor {
         if (rawW <= 0 || rawH <= 0) return null
 
         val rotationDegrees = if (autoRotateExif) readExifRotationDegrees(contentResolver, uri) else 0
-        val sampleSize = calculateInSampleSize(rawW, rawH, maxWidthPx, maxHeightPx)
+        val orientedRawW = if (rotationDegrees == 90 || rotationDegrees == 270) rawH else rawW
+        val orientedRawH = if (rotationDegrees == 90 || rotationDegrees == 270) rawW else rawH
 
+        val sampleSize = calculateInSampleSize(orientedRawW, orientedRawH, safeBoxW * 2, safeBoxH * 2)
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -58,26 +74,102 @@ object ImageProcessor {
             decoded
         }
 
-        val (targetW, targetH) = PoleLogic.fitInside(oriented.width, oriented.height, maxWidthPx, maxHeightPx)
-        val scaled = if (oriented.width != targetW || oriented.height != targetH) {
-            val s = Bitmap.createScaledBitmap(oriented, targetW, targetH, true)
-            if (s !== oriented) oriented.recycle()
-            s
-        } else {
-            oriented
+        val (displayW, displayH) = when (fitMode) {
+            FitMode.FILL_CROP -> safeBoxW to safeBoxH
+            FitMode.FIT -> PoleLogic.fitInside(oriented.width, oriented.height, safeBoxW, safeBoxH)
         }
 
-        val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(40, 98), baos)
-        val finalW = scaled.width
-        val finalH = scaled.height
-        scaled.recycle()
+        var working = when (fitMode) {
+            FitMode.FILL_CROP -> centerCropAndScale(oriented, safeBoxW, safeBoxH)
+            FitMode.FIT -> {
+                if (oriented.width != displayW || oriented.height != displayH) {
+                    val s = Bitmap.createScaledBitmap(oriented, displayW, displayH, true)
+                    if (s !== oriented) oriented.recycle()
+                    s
+                } else {
+                    oriented
+                }
+            }
+        }
 
+        // Auto-compress loop mirroring Python compress_and_fit
+        val startQ = jpegQuality.coerceIn(40, 95)
+        val minQ = 45
+        val targetMaxBytes = max(15_000, maxBytes)
+        var q = startQ
+        var finalBytes: ByteArray
+
+        while (true) {
+            val baos = ByteArrayOutputStream()
+            working.compress(Bitmap.CompressFormat.JPEG, q, baos)
+            finalBytes = baos.toByteArray()
+
+            if (finalBytes.size <= targetMaxBytes) {
+                break
+            }
+            if (q > minQ) {
+                q = max(minQ, q - 6)
+                continue
+            }
+            if (working.width <= 1 && working.height <= 1) {
+                break
+            }
+            val scale = min(0.85, sqrt(targetMaxBytes.toDouble() / finalBytes.size.toDouble()) * 0.9)
+            var nextW = max(1, (working.width * scale).toInt())
+            var nextH = max(1, (working.height * scale).toInt())
+            if (nextW == working.width && nextH == working.height) {
+                nextW = max(1, working.width - 1)
+                nextH = max(1, working.height - 1)
+            }
+            val resized = Bitmap.createScaledBitmap(working, nextW, nextH, true)
+            if (resized !== working) working.recycle()
+            working = resized
+            q = startQ
+        }
+
+        working.recycle()
+
+        // IMPORTANT: return displayW/displayH (matching the fitted cell box), NOT the shrunken
+        // post-compress pixel dims, so photos 3 & 4 display at the exact same scale inside Excel
+        // cells as photos 1 & 2 even when compressed harder to meet Max KB!
         return ProcessedJpeg(
-            bytes = baos.toByteArray(),
-            widthPx = finalW,
-            heightPx = finalH,
+            bytes = finalBytes,
+            displayWidthPx = displayW,
+            displayHeightPx = displayH,
         )
+    }
+
+    private fun centerCropAndScale(source: Bitmap, targetW: Int, targetH: Int): Bitmap {
+        val srcW = source.width
+        val srcH = source.height
+        val targetRatio = targetW.toFloat() / targetH.toFloat()
+        val srcRatio = srcW.toFloat() / srcH.toFloat()
+
+        val cropW: Int
+        val cropH: Int
+        val cropX: Int
+        val cropY: Int
+        if (srcRatio > targetRatio) {
+            cropH = srcH
+            cropW = (srcH * targetRatio).roundToInt().coerceIn(1, srcW)
+            cropX = (srcW - cropW) / 2
+            cropY = 0
+        } else {
+            cropW = srcW
+            cropH = (srcW / targetRatio).roundToInt().coerceIn(1, srcH)
+            cropX = 0
+            cropY = (srcH - cropH) / 2
+        }
+
+        val cropped = Bitmap.createBitmap(source, cropX, cropY, cropW, cropH)
+        if (cropped !== source) source.recycle()
+        return if (cropped.width != targetW || cropped.height != targetH) {
+            val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+            if (scaled !== cropped) cropped.recycle()
+            scaled
+        } else {
+            cropped
+        }
     }
 
     private fun readExifRotationDegrees(contentResolver: ContentResolver, uri: Uri): Int =
