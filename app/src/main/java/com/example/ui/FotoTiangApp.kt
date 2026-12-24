@@ -189,6 +189,12 @@ fun FotoTiangApp(
                                 }
                             },
                             onViewLogs = { viewModel.selectDestination(AppDestination.LOGS) },
+                            onCycleTheme = {
+                                val all = com.example.model.ThemeAccent.entries
+                                val next = all[(all.indexOf(uiState.settings.themeAccent) + 1) % all.size]
+                                viewModel.updateSettings { it.copy(themeAccent = next) }
+                                viewModel.showMessage("Tema diganti ke ${next.label}")
+                            },
                             onCopyFeedback = { msg -> viewModel.showMessage(msg) },
                             onClearLogs = viewModel::clearLogs,
                             onUpdateSettings = viewModel::updateSettings,
@@ -262,6 +268,12 @@ fun FotoTiangApp(
                             }
                         },
                         onViewLogs = { viewModel.selectDestination(AppDestination.LOGS) },
+                        onCycleTheme = {
+                            val all = com.example.model.ThemeAccent.entries
+                            val next = all[(all.indexOf(uiState.settings.themeAccent) + 1) % all.size]
+                            viewModel.updateSettings { it.copy(themeAccent = next) }
+                            viewModel.showMessage("Tema diganti ke ${next.label}")
+                        },
                         onCopyFeedback = { msg -> viewModel.showMessage(msg) },
                         onClearLogs = viewModel::clearLogs,
                         onUpdateSettings = viewModel::updateSettings,
@@ -315,6 +327,7 @@ private fun MainScreenContent(
     onShareOutput: () -> Unit,
     onOpenOutput: () -> Unit,
     onViewLogs: () -> Unit,
+    onCycleTheme: () -> Unit,
     onCopyFeedback: (String) -> Unit,
     onClearLogs: () -> Unit,
     onUpdateSettings: ((com.example.model.AppSettings) -> com.example.model.AppSettings) -> Unit,
@@ -338,6 +351,7 @@ private fun MainScreenContent(
                 onShareOutput = onShareOutput,
                 onOpenOutput = onOpenOutput,
                 onViewLogs = onViewLogs,
+                onCycleTheme = onCycleTheme,
             )
             AppDestination.LOGS -> LogsScreen(
                 uiState = uiState,

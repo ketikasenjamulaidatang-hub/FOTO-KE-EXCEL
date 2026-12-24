@@ -1,6 +1,6 @@
 {
   "name": "Foto Tiang",
-  "description": "Sisipkan foto inspeksi tiang secara otomatis ke template Excel (.xlsx) dalam mode batch atau ID manual.",
+  "description": "Aplikasi Android oleh ewith revenge untuk pemakaian pribadi: menyisipkan foto inspeksi tiang otomatis ke template Excel (.xlsx) mode batch atau ID manual.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

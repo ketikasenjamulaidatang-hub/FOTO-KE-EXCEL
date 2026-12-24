@@ -99,6 +99,7 @@ fun ProcessScreen(
     onShareOutput: () -> Unit,
     onOpenOutput: () -> Unit,
     onViewLogs: () -> Unit,
+    onCycleTheme: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val parsedManualIds by remember(uiState.manualIdsInput) {
@@ -123,6 +124,7 @@ fun ProcessScreen(
                     jobStatus = uiState.jobStatus,
                     subtitle = stringResource(R.string.app_subtitle),
                     themeAccent = uiState.settings.themeAccent,
+                    onCycleTheme = onCycleTheme,
                 )
             }
 
