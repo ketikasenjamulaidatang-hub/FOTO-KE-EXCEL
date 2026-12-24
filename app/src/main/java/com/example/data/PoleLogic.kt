@@ -14,7 +14,7 @@ object PoleLogic {
     const val PX_TO_PT = 0.75
     const val EMU_PER_PX = 9525L // 96 DPI: 914400 EMU/inch / 96 px/inch
     const val DEFAULT_PAD_PX = 6
-    val SUPPORTED_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+    val SUPPORTED_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "jfif", "bmp")
 
     private val SPLIT_REGEX = Regex("[\\s,;]+")
     private val UNSAFE_CHARS_REGEX = Regex("[^A-Za-z0-9_-]")
@@ -37,9 +37,6 @@ object PoleLogic {
         return result.toList()
     }
 
-    /**
-     * Legacy folder match helper kept for compatibility/tests.
-     */
     fun findFolderMatch(folders: List<ScannedFolder>, idTiang: String): ScannedFolder? {
         val normalizedTarget = normId(idTiang)
         if (normalizedTarget.isEmpty()) return null
@@ -48,12 +45,13 @@ object PoleLogic {
     }
 
     /**
-     * FTTH v5 indexed matcher: checks EVERY indexed image across the entire root tree.
-     * A photo matches an asset ID if `normId(id)` appears in EITHER `parentNorm` OR `stemNorm`,
-     * and its filename contains one of the category keywords.
-     *
-     * Prefers photos whose parent folder matches more strictly, and whose keyword matches as
-     * a distinct token (preventing ambiguous collisions across categories 1-4), then newest mtime.
+     * FTTH v5 indexed matcher (upgraded for nested folders & fast real-world batches):
+     * - `parentNorm` holds the FULL normalized relative path from the root folder
+     *   (e.g. `blaw1060001aksesoris`), so nested subfolders like `BLA-W1-060001/Aksesoris/IMG_1.jpg`
+     *   still match ID `BLA_W1_060001`!
+     * - Checks keywords against `stemLower` AND inner subfolder names (everything inside `parentName`
+     *   after the root segment).
+     * - Prefers exact folder match > token keyword match > substring match > newest mtime.
      */
     fun chooseBestIndexedPhoto(
         photoIndex: List<ScannedPhoto>,
@@ -66,34 +64,63 @@ object PoleLogic {
         val normalizedKeywords = keywords.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
         if (normalizedKeywords.isEmpty()) return null
 
-        val candidates = photoIndex.filter { photo ->
-            if (photo.ext.lowercase() !in SUPPORTED_EXTENSIONS) return@filter false
-            if (photo.documentUri.toString() in excludeUris) return@filter false
+        val candidates = ArrayList<ScannedPhoto>()
+        for (photo in photoIndex) {
+            if (photo.ext.lowercase() !in SUPPORTED_EXTENSIONS) continue
+            if (photo.documentUri.toString() in excludeUris) continue
             val matchesId = photo.parentNorm.contains(target) || photo.stemNorm.contains(target)
-            if (!matchesId) return@filter false
-            normalizedKeywords.any { kw -> photo.stemLower.contains(kw) }
+            if (!matchesId) continue
+
+            val parentLower = photo.parentName.lowercase()
+            val parentSegmentsLower = parentLower.split('/')
+            val matchesKeyword = normalizedKeywords.any { kw ->
+                photo.stemLower.contains(kw) ||
+                    parentSegmentsLower.any { seg ->
+                        seg.isNotEmpty() && normId(seg) != target && seg.contains(kw)
+                    }
+            }
+            if (matchesKeyword) {
+                candidates.add(photo)
+            }
         }
         if (candidates.isEmpty()) return null
 
         return candidates.maxWithOrNull(
             compareBy<ScannedPhoto>(
-                { if (it.parentNorm == target) 2 else if (it.parentNorm.contains(target)) 1 else 0 },
-                { scoreKeywordMatch(it.stemLower, normalizedKeywords) },
+                {
+                    val firstSegNorm = normId(it.parentName.substringBefore('/'))
+                    val lastSegNorm = normId(it.parentName.substringAfterLast('/'))
+                    when {
+                        lastSegNorm == target || firstSegNorm == target -> 2
+                        it.parentNorm.contains(target) -> 1
+                        else -> 0
+                    }
+                },
+                { scoreKeywordMatch(it.stemLower, it.parentName.lowercase(), normalizedKeywords) },
                 { it.lastModified },
             )
         )
     }
 
-    private fun scoreKeywordMatch(stemLower: String, keywords: List<String>): Int {
+    /** Returns photos belonging to the normalized ID (used for helpful diagnostic logs when keywords miss). */
+    fun photosForId(photoIndex: List<ScannedPhoto>, idTiang: String): List<ScannedPhoto> {
+        val target = normId(idTiang)
+        if (target.isEmpty()) return emptyList()
+        return photoIndex.filter { it.parentNorm.contains(target) || it.stemNorm.contains(target) }
+    }
+
+    private fun scoreKeywordMatch(stemLower: String, parentLower: String, keywords: List<String>): Int {
         val tokens = stemLower.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
         var best = 0
         for (kw in keywords) {
             val kwNormalized = kw.replace(Regex("[_\\-]+"), " ").trim()
             if (stemLower == kw || stemLower.replace(Regex("[_\\-]+"), " ").trim() == kwNormalized) {
-                best = max(best, 3)
+                best = max(best, 4)
             } else if (kwNormalized in tokens || tokens.contains(kw)) {
-                best = max(best, 2)
+                best = max(best, 3)
             } else if (stemLower.contains(kw)) {
+                best = max(best, 2)
+            } else if (parentLower.contains(kw)) {
                 best = max(best, 1)
             }
         }
@@ -110,11 +137,6 @@ object PoleLogic {
             .maxByOrNull { it.lastModified }
     }
 
-    /**
-     * Exact Excel pixel conversion from Python `get_merged_box_px`:
-     * - Column width chars -> px: `max(1.0, wChar * 7.0 + 5.0)`
-     * - Row height pt -> px: `hPt * (96.0 / 72.0)`
-     */
     fun colWidthCharsToPx(widthChars: Double): Double =
         max(1.0, widthChars * 7.0 + 5.0)
 
@@ -134,10 +156,6 @@ object PoleLogic {
         return boxW to boxH
     }
 
-    /**
-     * Fits (srcW, srcH) proportionally inside (maxW, maxH) without upscaling
-     * (mirrors `ratio = min(1.0, box_w / im.width, box_h / im.height)`).
-     */
     fun fitInside(srcW: Int, srcH: Int, maxW: Int, maxH: Int): Pair<Int, Int> {
         if (srcW <= 0 || srcH <= 0) return max(1, maxW) to max(1, maxH)
         if (srcW <= maxW && srcH <= maxH) return srcW to srcH
@@ -147,9 +165,6 @@ object PoleLogic {
         return outW to outH
     }
 
-    /**
-     * Exact header category mapping from Python `detect_column_groups`.
-     */
     fun categoryForHeader(rawValue: String): String? {
         val value = rawValue.trim().lowercase()
         if (value.isEmpty()) return null
@@ -162,10 +177,6 @@ object PoleLogic {
         }
     }
 
-    /**
-     * Computes exact centered pixel offset inside a merged/single cell box so all 4
-     * photos (Aksesoris, Label, Pondasi, Full) align identically inside Excel cells.
-     */
     fun computeCenteredOffsetPx(
         boxTotalPx: Double,
         displaySizePx: Int,

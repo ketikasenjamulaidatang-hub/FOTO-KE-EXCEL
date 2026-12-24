@@ -16,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -164,5 +165,69 @@ class PoleLogicAndXlsxTest {
         )
         val drawing2 = XlsxEngine.readZipEntries(secondOut).getValue("xl/drawings/drawing1.xml").toString(Charsets.UTF_8)
         assertEquals(4, Regex("<xdr:oneCellAnchor>").findAll(drawing2).count())
+    }
+
+    @Test
+    fun indexedMatcher_matchesNestedSubfoldersAndHeicFiles() {
+        val index = listOf(
+            photo("IMG_001.heic", "BLA-W1-060001/01_Aksesoris_Tiang", 100L, "n1"),
+            photo("IMG_002.jpg", "BLA-W1-060001/Label", 200L, "n2"),
+            photo("IMG_003.webp", "BLA-W1-060001/Pondasi", 300L, "n3"),
+            photo("IMG_004.png", "BLA-W1-060001/Full", 400L, "n4"),
+        )
+        val kw = AssetProfile.TIANG_7M.defaultKeywords
+        assertEquals("IMG_001.heic", PoleLogic.chooseBestIndexedPhoto(index, "BLA_W1_060001", kw.getValue("aksesoris"))?.name)
+        assertEquals("IMG_002.jpg", PoleLogic.chooseBestIndexedPhoto(index, "BLA_W1_060001", kw.getValue("label"))?.name)
+        assertEquals("IMG_003.webp", PoleLogic.chooseBestIndexedPhoto(index, "BLA_W1_060001", kw.getValue("pondasi"))?.name)
+        assertEquals("IMG_004.png", PoleLogic.chooseBestIndexedPhoto(index, "BLA_W1_060001", kw.getValue("full"))?.name)
+        assertEquals(4, PoleLogic.photosForId(index, "BLA_W1_060001").size)
+    }
+
+    @Test
+    fun xlsxEngine_insertImagesIntoWorkbookToFile_streamsTempJpegFilesCleanly() {
+        val template = XlsxEngine.createSampleTemplate(
+            sheetName = "FOTO TIANG 7m",
+            startRow = 10,
+            rules = AssetProfile.TIANG_7M.toColumnRules(),
+            sampleIds = listOf("BLA_W1_060001"),
+        )
+        val inspection = XlsxEngine.readSheetInspection(template, "FOTO TIANG 7m", 10)
+        val tmpDir = kotlin.io.path.createTempDirectory("ftth_test_").toFile()
+        try {
+            val tmpJpg = File(tmpDir, "sample.jpg").apply {
+                writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+            }
+            val box = XlsxEngine.getMergedBoxPx(inspection, 10, "B")
+            val outFile = File(tmpDir, "result_output.xlsx")
+
+            XlsxEngine.insertImagesIntoWorkbookToFile(
+                originalBytes = template,
+                sheetName = "FOTO TIANG 7m",
+                appendedRows = emptyList(),
+                images = listOf(
+                    PendingCellImage(
+                        anchorRow1Based = box.anchorRow1Based,
+                        anchorCol0Based = box.anchorCol0Based,
+                        anchorCellRef = box.anchorCell,
+                        displayWidthPx = 120,
+                        displayHeightPx = 90,
+                        colOffsetPx = 10,
+                        rowOffsetPx = 10,
+                        imageName = "BLA_W1_060001_aksesoris.jpg",
+                        jpegFile = tmpJpg,
+                    )
+                ),
+                defaultRowHeightPt = 120.0,
+                outputFile = outFile,
+            )
+
+            assertTrue(outFile.exists() && outFile.length() > 0L)
+            val entries = XlsxEngine.readZipEntries(outFile.readBytes())
+            val drawing = entries.getValue("xl/drawings/drawing1.xml").toString(Charsets.UTF_8)
+            assertEquals(1, Regex("<xdr:oneCellAnchor>").findAll(drawing).count())
+            assertTrue(entries.keys.any { it.startsWith("xl/media/foto_tiang_") && it.endsWith(".jpg") })
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

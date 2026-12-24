@@ -6,6 +6,9 @@ import org.w3c.dom.Element
 import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.StringWriter
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -70,12 +73,13 @@ data class PendingCellImage(
     val anchorRow1Based: Int, // 1-based Excel row (top-left of merged range)
     val anchorCol0Based: Int, // 0-based Excel column (top-left of merged range)
     val anchorCellRef: String,
-    val jpegBytes: ByteArray,
+    val jpegBytes: ByteArray = ByteArray(0),
     val displayWidthPx: Int,
     val displayHeightPx: Int,
     val colOffsetPx: Int,
     val rowOffsetPx: Int,
     val imageName: String,
+    val jpegFile: File? = null,
 )
 
 data class AppendedRowCell(
@@ -444,6 +448,45 @@ object XlsxEngine {
      * - Using consistent centered `oneCellAnchor` coordinates for ALL 4 photos.
      * - Preserving all other sheets, styles, borders, formulas, and merged cells.
      */
+    /**
+     * Streams the modified `.xlsx` workbook + all resized JPEG files directly to [outputFile]
+     * without holding thousands of images in memory (safe for 1,500+ IDs / 6,000+ photos!).
+     */
+    fun insertImagesIntoWorkbookToFile(
+        originalBytes: ByteArray,
+        sheetName: String,
+        appendedRows: List<AppendedRowCell>,
+        images: List<PendingCellImage>,
+        defaultRowHeightPt: Double,
+        outputFile: File,
+    ) {
+        val entries = readZipEntries(originalBytes)
+        val mediaFileEntries = LinkedHashMap<String, File>()
+        prepareModifiedEntries(entries, sheetName, appendedRows, images, defaultRowHeightPt, mediaFileEntries)
+
+        outputFile.parentFile?.mkdirs()
+        ZipOutputStream(FileOutputStream(outputFile)).use { zos ->
+            val buf = ByteArray(16 * 1024)
+            for ((name, content) in entries) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(content)
+                zos.closeEntry()
+            }
+            for ((zipPath, file) in mediaFileEntries) {
+                if (!file.exists()) continue
+                zos.putNextEntry(ZipEntry(zipPath))
+                FileInputStream(file).use { fis ->
+                    var read = fis.read(buf)
+                    while (read >= 0) {
+                        zos.write(buf, 0, read)
+                        read = fis.read(buf)
+                    }
+                }
+                zos.closeEntry()
+            }
+        }
+    }
+
     fun insertImagesIntoWorkbook(
         originalBytes: ByteArray,
         sheetName: String,
@@ -452,6 +495,24 @@ object XlsxEngine {
         defaultRowHeightPt: Double,
     ): ByteArray {
         val entries = readZipEntries(originalBytes)
+        val mediaFileEntries = LinkedHashMap<String, File>()
+        prepareModifiedEntries(entries, sheetName, appendedRows, images, defaultRowHeightPt, mediaFileEntries)
+        for ((zipPath, file) in mediaFileEntries) {
+            if (file.exists()) {
+                entries[zipPath] = file.readBytes()
+            }
+        }
+        return writeZipEntries(entries)
+    }
+
+    private fun prepareModifiedEntries(
+        entries: LinkedHashMap<String, ByteArray>,
+        sheetName: String,
+        appendedRows: List<AppendedRowCell>,
+        images: List<PendingCellImage>,
+        defaultRowHeightPt: Double,
+        outMediaFiles: MutableMap<String, File>,
+    ) {
         val sheetPaths = parseWorkbookSheets(entries)
         val actualKey = sheetPaths.keys.firstOrNull { it == sheetName }
             ?: sheetPaths.keys.firstOrNull { it.equals(sheetName, ignoreCase = true) }
@@ -550,20 +611,23 @@ object XlsxEngine {
             val drawingRelsRoot = drawingRelsDoc.documentElement
 
             // Remove any existing anchor sitting at the same (col0, row0) as a newly inserted image
-            val replacingCells = images.map { (it.anchorCol0Based) to (it.anchorRow1Based - 1) }.toSet()
+            val replacingCells = images.map { it.anchorCol0Based to (it.anchorRow1Based - 1) }.toSet()
             removeAnchorsAtCells(wsDrRoot, replacingCells)
 
             var nextShapeId = maxExistingShapeId(wsDrRoot) + 1
             var nextMediaNum = nextAvailableNumber(entries.keys, Regex("^xl/media/foto_tiang_(\\d+)\\.(?:jpg|jpeg)$"))
 
-            // Insert deterministically sorted by (row, col) so XML order matches visual grid 1..4
             val orderedImages = images.sortedWith(compareBy({ it.anchorRow1Based }, { it.anchorCol0Based }))
 
             for (img in orderedImages) {
                 val mediaFileName = "foto_tiang_$nextMediaNum.jpg"
                 nextMediaNum++
                 val mediaZipPath = "xl/media/$mediaFileName"
-                entries[mediaZipPath] = img.jpegBytes
+                if (img.jpegFile != null) {
+                    outMediaFiles[mediaZipPath] = img.jpegFile
+                } else {
+                    entries[mediaZipPath] = img.jpegBytes
+                }
 
                 val imgRelId = nextAvailableRelId(drawingRelsRoot)
                 val relEl = drawingRelsDoc.createElementNS(PKG_REL_NS, "Relationship")
@@ -592,7 +656,6 @@ object XlsxEngine {
         }
 
         entries[sheetPath] = serializeXml(sheetDoc)
-        return writeZipEntries(entries)
     }
 
     /**

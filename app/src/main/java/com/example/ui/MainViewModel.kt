@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AppendedRowCell
 import com.example.data.DocumentScanner
 import com.example.data.ExcelShareHelper
+import com.example.data.ImageDecodeResult
 import com.example.data.ImageProcessor
 import com.example.data.PendingCellImage
 import com.example.data.PoleLogic
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -338,6 +340,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     LogLevel.INFO,
                     "Total foto terindeks: ${scan.allPhotos.size} file (${scan.folders.size} subfolder) dari '${scan.folderName}'.",
                 )
+                if (scan.allPhotos.isNotEmpty()) {
+                    val samplePaths = scan.allPhotos.take(3).joinToString(" | ") {
+                        if (it.parentName.isNotEmpty()) "${it.parentName}/${it.name}" else it.name
+                    }
+                    appendLog(LogLevel.INFO, "Contoh path terindeks: $samplePaths")
+                } else {
+                    appendLog(LogLevel.WARNING, "Tidak ada file gambar didukung ditemukan di dalam '${scan.folderName}'.")
+                }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -413,271 +423,373 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             try {
                 val settings = state.settings
-                val outcome = withContext(Dispatchers.IO) {
-                    val inspection = XlsxEngine.readSheetInspection(bytes, sheet, startRow, rules)
-                    appendLogFromBackground(
-                        LogLevel.INFO,
-                        "Mapping (${inspection.sheetName}): ${XlsxEngine.formatColumnGroups(inspection.columnGroups)}",
-                    )
+                val tmpDir = File(app.cacheDir, "_ftth_tmp_${System.currentTimeMillis()}")
+                val outcome = try {
+                    withContext(Dispatchers.IO) {
+                        tmpDir.mkdirs()
+                        val inspection = XlsxEngine.readSheetInspection(bytes, sheet, startRow, rules)
+                        appendLogThreadSafe(
+                            LogLevel.INFO,
+                            "Mapping (${inspection.sheetName}): ${XlsxEngine.formatColumnGroups(inspection.columnGroups)}",
+                        )
 
-                    // Build normalized lookup across ALL detected column groups (supports side-by-side groups)
-                    data class TargetItem(
-                        val rowNum: Int,
-                        val poleId: String,
-                        val idColIndex: Int,
-                        val colMap: Map<String, String>, // categoryKey -> columnLetter
-                        val isAppended: Boolean,
-                    )
+                        // Build normalized lookup across ALL detected column groups (supports side-by-side groups)
+                        data class TargetItem(
+                            val rowNum: Int,
+                            val poleId: String,
+                            val idColIndex: Int,
+                            val colMap: Map<String, String>, // categoryKey -> columnLetter
+                            val isAppended: Boolean,
+                        )
 
-                    val rowByNorm = LinkedHashMap<String, MutableList<TargetItem>>()
-                    for (group in inspection.columnGroups) {
-                        for (r in startRow..inspection.maxRow) {
-                            val valText = inspection.cellValues[r to group.idColIndex]?.trim().orEmpty()
-                            if (valText.isNotEmpty()) {
-                                val key = PoleLogic.normId(valText)
-                                rowByNorm.getOrPut(key) { ArrayList() }.add(
+                        val rowByNorm = LinkedHashMap<String, MutableList<TargetItem>>()
+                        for (group in inspection.columnGroups) {
+                            for (r in startRow..inspection.maxRow) {
+                                val valText = inspection.cellValues[r to group.idColIndex]?.trim().orEmpty()
+                                if (valText.isNotEmpty()) {
+                                    val key = PoleLogic.normId(valText)
+                                    rowByNorm.getOrPut(key) { ArrayList() }.add(
+                                        TargetItem(
+                                            rowNum = r,
+                                            poleId = valText,
+                                            idColIndex = group.idColIndex,
+                                            colMap = group.columns,
+                                            isAppended = false,
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        val appendedRows = ArrayList<AppendedRowCell>()
+                        val targets: List<TargetItem> = if (state.mode == ProcessMode.MANUAL) {
+                            val firstGroup = inspection.columnGroups.first()
+                            var nextRow = max(startRow, inspection.maxRow + 1)
+                            manualIds.map { mid ->
+                                val key = PoleLogic.normId(mid)
+                                val existing = rowByNorm[key]?.firstOrNull()
+                                if (existing != null) {
+                                    existing
+                                } else {
+                                    val r = nextRow++
+                                    appendedRows.add(AppendedRowCell(r, firstGroup.idColIndex, mid))
                                     TargetItem(
                                         rowNum = r,
-                                        poleId = valText,
-                                        idColIndex = group.idColIndex,
-                                        colMap = group.columns,
-                                        isAppended = false,
+                                        poleId = mid,
+                                        idColIndex = firstGroup.idColIndex,
+                                        colMap = firstGroup.columns,
+                                        isAppended = true,
                                     )
-                                )
+                                }
                             }
+                        } else {
+                            rowByNorm.values.flatten()
                         }
-                    }
 
-                    val appendedRows = ArrayList<AppendedRowCell>()
-                    val targets: List<TargetItem> = if (state.mode == ProcessMode.MANUAL) {
-                        val firstGroup = inspection.columnGroups.first()
-                        var nextRow = max(startRow, inspection.maxRow + 1)
-                        manualIds.map { mid ->
-                            val key = PoleLogic.normId(mid)
-                            val existing = rowByNorm[key]?.firstOrNull()
-                            if (existing != null) {
-                                existing
-                            } else {
-                                val r = nextRow++
-                                appendedRows.add(AppendedRowCell(r, firstGroup.idColIndex, mid))
-                                TargetItem(
-                                    rowNum = r,
-                                    poleId = mid,
-                                    idColIndex = firstGroup.idColIndex,
-                                    colMap = firstGroup.columns,
-                                    isAppended = true,
-                                )
-                            }
+                        if (targets.isEmpty()) {
+                            throw IllegalStateException("Tidak ada ID ditemukan mulai baris $startRow di sheet '$sheet'.")
                         }
-                    } else {
-                        rowByNorm.values.flatten()
-                    }
 
-                    if (targets.isEmpty()) {
-                        throw IllegalStateException("Tidak ada ID ditemukan mulai baris $startRow di sheet '$sheet'.")
-                    }
-
-                    // Build keyword lookup map combining custom ColumnRules + active AssetProfile defaults
-                    val keywordByCategory = HashMap<String, List<String>>()
-                    for ((cat, kws) in state.assetProfile.defaultKeywords) {
-                        keywordByCategory[cat] = kws
-                    }
-                    for (rule in rules) {
-                        keywordByCategory[rule.resolvedCategory] = rule.keywords
-                    }
-                    val titleByCategory = mapOf(
-                        "aksesoris" to "Aksesoris",
-                        "label" to "Label",
-                        "pondasi" to "Pondasi",
-                        "full" to "Full",
-                    )
-
-                    val maxBytes = max(15_000, settings.maxPhotoKb * 1024)
-                    val pendingImages = ArrayList<PendingCellImage>()
-                    val rowResults = ArrayList<RowProcessResult>()
-                    var insertedCount = 0
-                    var missingCount = 0
-
-                    targets.forEachIndexed { idx, target ->
-                        val frac = (idx.toFloat() / targets.size.toFloat()) * 0.84f + 0.06f
-                        withContext(Dispatchers.Main) {
-                            _uiState.update {
-                                it.copy(
-                                    progressFraction = frac,
-                                    progressMessage = "Memproses ${target.poleId} (${idx + 1}/${targets.size})",
-                                )
+                        // Pre-index photos by normalized folder segment for O(1) lookup on 1,500+ ID batches
+                        val indexBySegNorm = HashMap<String, MutableList<ScannedPhoto>>()
+                        for (p in cachedPhotoIndex) {
+                            val seen = HashSet<String>()
+                            for (seg in p.parentName.split('/')) {
+                                val sn = PoleLogic.normId(seg)
+                                if (sn.isNotEmpty() && seen.add(sn)) {
+                                    indexBySegNorm.getOrPut(sn) { ArrayList() }.add(p)
+                                }
                             }
                         }
 
-                        val usedUrisForRow = HashSet<String>()
-                        val colMatches = ArrayList<ColumnMatchResult>()
-                        var matchedAnyFolder: String? = null
-
-                        // Deterministic order: 1. aksesoris, 2. label, 3. pondasi, 4. full (+ any extra custom cols)
-                        for ((catKey, colLetter) in target.colMap) {
-                            val keywords = keywordByCategory[catKey]
-                                ?: rules.firstOrNull { it.columnLetter.equals(colLetter, ignoreCase = true) }?.keywords
-                                ?: listOf(catKey)
-                            val ruleTitle = titleByCategory[catKey]
-                                ?: rules.firstOrNull { it.columnLetter.equals(colLetter, ignoreCase = true) }?.title
-                                ?: catKey.replaceFirstChar { it.uppercase() }
-
-                            val candidate = PoleLogic.chooseBestIndexedPhoto(
-                                photoIndex = cachedPhotoIndex,
-                                idTiang = target.poleId,
-                                keywords = keywords,
-                                excludeUris = usedUrisForRow,
-                            )
-
-                            if (candidate == null) {
-                                missingCount++
-                                colMatches.add(
-                                    ColumnMatchResult(
-                                        columnLetter = colLetter,
-                                        ruleTitle = ruleTitle,
-                                        inserted = false,
-                                        reason = "foto tidak ditemukan",
-                                    )
-                                )
-                                appendLogFromBackground(
-                                    LogLevel.WARNING,
-                                    "[MISS] ${target.poleId} ($catKey/$colLetter): foto tidak ditemukan",
-                                )
-                                continue
-                            }
-
-                            usedUrisForRow.add(candidate.documentUri.toString())
-                            if (matchedAnyFolder == null) matchedAnyFolder = candidate.parentName
-
-                            val box = XlsxEngine.getMergedBoxPx(
-                                inspection = inspection,
-                                row1Based = target.rowNum,
-                                colLetter = colLetter,
-                                padPx = PoleLogic.DEFAULT_PAD_PX,
-                                dpiScale = settings.dpiScale,
-                            )
-
-                            val jpeg = ImageProcessor.processToJpeg(
-                                contentResolver = app.contentResolver,
-                                uri = candidate.documentUri,
-                                boxWidthPx = box.boxWidthPx,
-                                boxHeightPx = box.boxHeightPx,
-                                fitMode = settings.fitMode,
-                                jpegQuality = settings.jpegQuality,
-                                maxBytes = maxBytes,
-                                autoRotateExif = settings.autoRotateExif,
-                            )
-
-                            if (jpeg == null) {
-                                missingCount++
-                                colMatches.add(
-                                    ColumnMatchResult(
-                                        columnLetter = colLetter,
-                                        ruleTitle = ruleTitle,
-                                        inserted = false,
-                                        sourceFileName = candidate.name,
-                                        reason = "gagal decode gambar",
-                                    )
-                                )
-                                appendLogFromBackground(
-                                    LogLevel.ERROR,
-                                    "[ERR] ${target.poleId} ($catKey/$colLetter): gagal membaca ${candidate.name}",
-                                )
-                                continue
-                            }
-
-                            // Exact centered offset inside merged/single cell box so ALL 4 photos align identically
-                            val colOff = PoleLogic.computeCenteredOffsetPx(
-                                boxTotalPx = box.totalWidthPx,
-                                displaySizePx = jpeg.displayWidthPx,
-                                padPx = PoleLogic.DEFAULT_PAD_PX,
-                            )
-                            val rowOff = PoleLogic.computeCenteredOffsetPx(
-                                boxTotalPx = box.totalHeightPx,
-                                displaySizePx = jpeg.displayHeightPx,
-                                padPx = PoleLogic.DEFAULT_PAD_PX,
-                            )
-
-                            val safeName = PoleLogic.sanitizeFileToken("${target.poleId}_${catKey}_${target.rowNum}")
-                            pendingImages.add(
-                                PendingCellImage(
-                                    anchorRow1Based = box.anchorRow1Based,
-                                    anchorCol0Based = box.anchorCol0Based,
-                                    anchorCellRef = box.anchorCell,
-                                    jpegBytes = jpeg.bytes,
-                                    displayWidthPx = jpeg.displayWidthPx,
-                                    displayHeightPx = jpeg.displayHeightPx,
-                                    colOffsetPx = colOff,
-                                    rowOffsetPx = rowOff,
-                                    imageName = "$safeName.jpg",
-                                )
-                            )
-                            insertedCount++
-                            colMatches.add(
-                                ColumnMatchResult(
-                                    columnLetter = colLetter,
-                                    ruleTitle = ruleTitle,
-                                    inserted = true,
-                                    sourceFileName = candidate.name,
-                                    widthPx = jpeg.displayWidthPx,
-                                    heightPx = jpeg.displayHeightPx,
-                                    sizeBytes = jpeg.bytes.size,
-                                    anchorCell = box.anchorCell,
-                                )
-                            )
+                        // Build keyword lookup map combining custom ColumnRules + active AssetProfile defaults
+                        val keywordByCategory = HashMap<String, List<String>>()
+                        for ((cat, kws) in state.assetProfile.defaultKeywords) {
+                            keywordByCategory[cat] = kws
                         }
-
-                        rowResults.add(
-                            RowProcessResult(
-                                poleId = target.poleId,
-                                rowNumber = target.rowNum,
-                                folderFound = matchedAnyFolder != null,
-                                folderName = matchedAnyFolder,
-                                appendedRow = target.isAppended,
-                                columns = colMatches,
-                            )
+                        for (rule in rules) {
+                            keywordByCategory[rule.resolvedCategory] = rule.keywords
+                        }
+                        val titleByCategory = mapOf(
+                            "aksesoris" to "Aksesoris",
+                            "label" to "Label",
+                            "pondasi" to "Pondasi",
+                            "full" to "Full",
                         )
-                    }
 
-                    withContext(Dispatchers.Main) {
+                        val maxBytes = max(15_000, settings.maxPhotoKb * 1024)
+                        val pendingImages = ArrayList<PendingCellImage>()
+                        val rowResults = ArrayList<RowProcessResult>()
+                        var insertedCount = 0
+                        var missingCount = 0
+                        var decodeErrorCount = 0
+                        var loggedMissLines = 0
+                        var loggedErrLines = 0
+                        var diagnosticIdSamples = 0
+                        var firstDecodeError: String? = null
+                        var lastProgressEmitMs = 0L
+
+                        targets.forEachIndexed { idx, target ->
+                            val nowMs = System.currentTimeMillis()
+                            if (idx == 0 || idx == targets.lastIndex || nowMs - lastProgressEmitMs >= 100L) {
+                                lastProgressEmitMs = nowMs
+                                val frac = (idx.toFloat() / targets.size.toFloat()) * 0.84f + 0.06f
+                                _uiState.update {
+                                    it.copy(
+                                        progressFraction = frac,
+                                        progressMessage = "Memproses ${target.poleId} (${idx + 1}/${targets.size})",
+                                    )
+                                }
+                            }
+
+                            val targetNorm = PoleLogic.normId(target.poleId)
+                            val exactBucket = indexBySegNorm[targetNorm]
+                            val hasExactBucket = !exactBucket.isNullOrEmpty()
+                            val usedUrisForRow = HashSet<String>()
+                            val colMatches = ArrayList<ColumnMatchResult>()
+                            var matchedAnyFolder: String? = if (hasExactBucket) {
+                                exactBucket!!.first().parentName.substringBefore('/')
+                            } else {
+                                null
+                            }
+
+                            // Deterministic order: 1. aksesoris, 2. label, 3. pondasi, 4. full (+ any extra custom cols)
+                            for ((catKey, colLetter) in target.colMap) {
+                                val keywords = keywordByCategory[catKey]
+                                    ?: rules.firstOrNull { it.columnLetter.equals(colLetter, ignoreCase = true) }?.keywords
+                                    ?: listOf(catKey)
+                                val ruleTitle = titleByCategory[catKey]
+                                    ?: rules.firstOrNull { it.columnLetter.equals(colLetter, ignoreCase = true) }?.title
+                                    ?: catKey.replaceFirstChar { it.uppercase() }
+
+                                var candidate = if (hasExactBucket) {
+                                    PoleLogic.chooseBestIndexedPhoto(
+                                        photoIndex = exactBucket!!,
+                                        idTiang = target.poleId,
+                                        keywords = keywords,
+                                        excludeUris = usedUrisForRow,
+                                    )
+                                } else {
+                                    null
+                                }
+                                if (candidate == null && (!hasExactBucket || exactBucket!!.size < cachedPhotoIndex.size)) {
+                                    // Fallback substring scan only when exact folder bucket misses
+                                    if (!hasExactBucket || diagnosticIdSamples < 10 || usedUrisForRow.isEmpty()) {
+                                        candidate = PoleLogic.chooseBestIndexedPhoto(
+                                            photoIndex = cachedPhotoIndex,
+                                            idTiang = target.poleId,
+                                            keywords = keywords,
+                                            excludeUris = usedUrisForRow,
+                                        )
+                                    }
+                                }
+
+                                if (candidate == null) {
+                                    missingCount++
+                                    val reasonText = if (hasExactBucket) {
+                                        "keyword tidak cocok"
+                                    } else {
+                                        "foto tidak ditemukan"
+                                    }
+                                    colMatches.add(
+                                        ColumnMatchResult(
+                                            columnLetter = colLetter,
+                                            ruleTitle = ruleTitle,
+                                            inserted = false,
+                                            reason = reasonText,
+                                        )
+                                    )
+                                    if (loggedMissLines < 25) {
+                                        loggedMissLines++
+                                        appendLogThreadSafe(
+                                            LogLevel.WARNING,
+                                            "[MISS] ${target.poleId} ($catKey/$colLetter): $reasonText",
+                                        )
+                                    }
+                                    continue
+                                }
+
+                                usedUrisForRow.add(candidate.documentUri.toString())
+                                if (matchedAnyFolder == null) matchedAnyFolder = candidate.parentName
+
+                                val box = XlsxEngine.getMergedBoxPx(
+                                    inspection = inspection,
+                                    row1Based = target.rowNum,
+                                    colLetter = colLetter,
+                                    padPx = PoleLogic.DEFAULT_PAD_PX,
+                                    dpiScale = settings.dpiScale,
+                                )
+
+                                val safeName = PoleLogic.sanitizeFileToken("${target.poleId}_${catKey}_${target.rowNum}")
+                                val tmpJpegFile = File(tmpDir, "${safeName}_${pendingImages.size}.jpg")
+
+                                when (
+                                    val decodeResult = ImageProcessor.processToJpeg(
+                                        contentResolver = app.contentResolver,
+                                        uri = candidate.documentUri,
+                                        boxWidthPx = box.boxWidthPx,
+                                        boxHeightPx = box.boxHeightPx,
+                                        fitMode = settings.fitMode,
+                                        jpegQuality = settings.jpegQuality,
+                                        maxBytes = maxBytes,
+                                        autoRotateExif = settings.autoRotateExif,
+                                        outputFile = tmpJpegFile,
+                                    )
+                                ) {
+                                    is ImageDecodeResult.Failure -> {
+                                        missingCount++
+                                        decodeErrorCount++
+                                        if (firstDecodeError == null) {
+                                            firstDecodeError = "${candidate.name}: ${decodeResult.reason}"
+                                        }
+                                        colMatches.add(
+                                            ColumnMatchResult(
+                                                columnLetter = colLetter,
+                                                ruleTitle = ruleTitle,
+                                                inserted = false,
+                                                sourceFileName = candidate.name,
+                                                reason = decodeResult.reason,
+                                            )
+                                        )
+                                        if (loggedErrLines < 25) {
+                                            loggedErrLines++
+                                            appendLogThreadSafe(
+                                                LogLevel.ERROR,
+                                                "[ERR] ${target.poleId} ($catKey/$colLetter): ${candidate.name} -> ${decodeResult.reason}",
+                                            )
+                                        }
+                                    }
+                                    is ImageDecodeResult.Success -> {
+                                        val jpeg = decodeResult.jpeg
+                                        // Exact centered offset inside merged/single cell box so ALL 4 photos align identically
+                                        val colOff = PoleLogic.computeCenteredOffsetPx(
+                                            boxTotalPx = box.totalWidthPx,
+                                            displaySizePx = jpeg.displayWidthPx,
+                                            padPx = PoleLogic.DEFAULT_PAD_PX,
+                                        )
+                                        val rowOff = PoleLogic.computeCenteredOffsetPx(
+                                            boxTotalPx = box.totalHeightPx,
+                                            displaySizePx = jpeg.displayHeightPx,
+                                            padPx = PoleLogic.DEFAULT_PAD_PX,
+                                        )
+
+                                        pendingImages.add(
+                                            PendingCellImage(
+                                                anchorRow1Based = box.anchorRow1Based,
+                                                anchorCol0Based = box.anchorCol0Based,
+                                                anchorCellRef = box.anchorCell,
+                                                displayWidthPx = jpeg.displayWidthPx,
+                                                displayHeightPx = jpeg.displayHeightPx,
+                                                colOffsetPx = colOff,
+                                                rowOffsetPx = rowOff,
+                                                imageName = "$safeName.jpg",
+                                                jpegFile = jpeg.file,
+                                            )
+                                        )
+                                        insertedCount++
+                                        colMatches.add(
+                                            ColumnMatchResult(
+                                                columnLetter = colLetter,
+                                                ruleTitle = ruleTitle,
+                                                inserted = true,
+                                                sourceFileName = candidate.name,
+                                                widthPx = jpeg.displayWidthPx,
+                                                heightPx = jpeg.displayHeightPx,
+                                                sizeBytes = jpeg.bytesSize,
+                                                anchorCell = box.anchorCell,
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (hasExactBucket && usedUrisForRow.isEmpty() && diagnosticIdSamples < 5) {
+                                diagnosticIdSamples++
+                                val sampleFiles = exactBucket!!.take(4).joinToString(", ") {
+                                    "${it.parentName}/${it.name}"
+                                }
+                                appendLogThreadSafe(
+                                    LogLevel.INFO,
+                                    "[INFO] File ditemukan untuk ${target.poleId} tapi keyword belum cocok: $sampleFiles",
+                                )
+                            } else if (!hasExactBucket && matchedAnyFolder == null && diagnosticIdSamples < 5) {
+                                diagnosticIdSamples++
+                                val related = PoleLogic.photosForId(cachedPhotoIndex, target.poleId)
+                                if (related.isNotEmpty()) {
+                                    matchedAnyFolder = related.first().parentName.substringBefore('/')
+                                    val sampleFiles = related.take(4).joinToString(", ") {
+                                        "${it.parentName}/${it.name}"
+                                    }
+                                    appendLogThreadSafe(
+                                        LogLevel.INFO,
+                                        "[INFO] File terkait ${target.poleId}: $sampleFiles",
+                                    )
+                                }
+                            }
+
+                            rowResults.add(
+                                RowProcessResult(
+                                    poleId = target.poleId,
+                                    rowNumber = target.rowNum,
+                                    folderFound = matchedAnyFolder != null,
+                                    folderName = matchedAnyFolder,
+                                    appendedRow = target.isAppended,
+                                    columns = colMatches,
+                                )
+                            )
+                        }
+
+                        if (decodeErrorCount > 25) {
+                            appendLogThreadSafe(
+                                LogLevel.ERROR,
+                                "... dan ${decodeErrorCount - 25} error decode lainnya (contoh awal: $firstDecodeError)",
+                            )
+                        }
+                        if (missingCount - decodeErrorCount > 25) {
+                            appendLogThreadSafe(
+                                LogLevel.WARNING,
+                                "... dan ${missingCount - decodeErrorCount - 25} foto missing lainnya.",
+                            )
+                        }
+
                         _uiState.update {
                             it.copy(
                                 progressFraction = 0.93f,
                                 progressMessage = "Menyimpan 1 file output Excel…",
                             )
                         }
+
+                        // Single output file ONLY — no part splits, no CSV/Excel log files!
+                        val outName = "${wbInfo.stem}_output.xlsx"
+                        val outDir = File(app.cacheDir, "excel_outputs").apply { mkdirs() }
+                        val outFile = File(outDir, outName)
+                        XlsxEngine.insertImagesIntoWorkbookToFile(
+                            originalBytes = bytes,
+                            sheetName = inspection.sheetName,
+                            appendedRows = appendedRows,
+                            images = pendingImages,
+                            defaultRowHeightPt = settings.fallbackRowHeightPt,
+                            outputFile = outFile,
+                        )
+
+                        OutputResult(
+                            file = outFile,
+                            fileName = outFile.name,
+                            sizeBytes = outFile.length(),
+                            totalTargets = targets.size,
+                            insertedPhotos = insertedCount,
+                            missingCount = missingCount,
+                            sheetName = inspection.sheetName,
+                            finishedAtLabel = timeFormat.format(Date()),
+                        ) to Pair(rowResults, decodeErrorCount to firstDecodeError)
                     }
-
-                    val outputBytes = XlsxEngine.insertImagesIntoWorkbook(
-                        originalBytes = bytes,
-                        sheetName = inspection.sheetName,
-                        appendedRows = appendedRows,
-                        images = pendingImages,
-                        defaultRowHeightPt = settings.fallbackRowHeightPt,
-                    )
-
-                    // Single output file ONLY — no part splits, no CSV/Excel log files!
-                    val outName = "${wbInfo.stem}_output.xlsx"
-                    val outFile = ExcelShareHelper.saveToCache(
-                        app,
-                        "excel_outputs",
-                        outName,
-                        outputBytes,
-                    )
-
-                    OutputResult(
-                        file = outFile,
-                        fileName = outFile.name,
-                        sizeBytes = outFile.length(),
-                        totalTargets = targets.size,
-                        insertedPhotos = insertedCount,
-                        missingCount = missingCount,
-                        sheetName = inspection.sheetName,
-                        finishedAtLabel = timeFormat.format(Date()),
-                    ) to rowResults
+                } finally {
+                    tmpDir.deleteRecursively()
                 }
 
-                val (outputResult, rowResults) = outcome
+                val (outputResult, extra) = outcome
+                val (rowResults, errorStats) = extra
+                val (decodeErrorCount, firstDecodeError) = errorStats
                 _uiState.update {
                     it.copy(
                         jobStatus = JobStatus.DONE,
@@ -685,12 +797,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         progressMessage = "Selesai • 1 file output (${outputResult.insertedPhotos} foto masuk)",
                         outputResult = outputResult,
                         rowResults = rowResults,
-                        snackbarMessage = "Selesai! 1 file '${outputResult.fileName}' siap (${outputResult.insertedPhotos} foto masuk).",
+                        snackbarMessage = if (decodeErrorCount > 0) {
+                            "Selesai: ${outputResult.insertedPhotos} masuk, $decodeErrorCount gagal decode. Cek Log & Hasil."
+                        } else {
+                            "Selesai! 1 file '${outputResult.fileName}' siap (${outputResult.insertedPhotos} foto masuk)."
+                        },
                     )
                 }
+                val errNote = if (decodeErrorCount > 0) {
+                    " | Error decode: $decodeErrorCount (contoh: $firstDecodeError)"
+                } else {
+                    ""
+                }
                 appendLog(
-                    LogLevel.SUCCESS,
-                    "SELESAI -> ${outputResult.fileName} | Foto masuk: ${outputResult.insertedPhotos} | Missing: ${outputResult.missingCount} (tanpa file log tambahan)",
+                    if (outputResult.insertedPhotos == 0 && decodeErrorCount > 0) LogLevel.ERROR else LogLevel.SUCCESS,
+                    "SELESAI -> ${outputResult.fileName} | Foto masuk: ${outputResult.insertedPhotos} | Missing: ${outputResult.missingCount}$errNote",
                 )
             } catch (e: Exception) {
                 _uiState.update {
@@ -790,19 +911,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun appendLogFromBackground(level: LogLevel, message: String) {
-        withContext(Dispatchers.Main) {
-            appendLog(level, message)
-        }
+    private fun appendLogThreadSafe(level: LogLevel, message: String) {
+        appendLog(level, message)
     }
 
     private fun appendLog(level: LogLevel, message: String) {
-        val entry = LogEntry(
-            id = ++logSequence,
-            timestamp = timeFormat.format(Date()),
-            level = level,
-            message = message,
-        )
+        val entry = synchronized(this) {
+            LogEntry(
+                id = ++logSequence,
+                timestamp = timeFormat.format(Date()),
+                level = level,
+                message = message,
+            )
+        }
         _uiState.update { state ->
             state.copy(logs = (state.logs + entry).takeLast(500))
         }

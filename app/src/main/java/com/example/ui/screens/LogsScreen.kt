@@ -24,13 +24,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOff
 import androidx.compose.material.icons.rounded.Numbers
-import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.FilterChip
@@ -227,14 +227,19 @@ fun LogsScreen(
             } else if (filteredRows.isEmpty()) {
                 item {
                     EmptyPlaceholder(
-                        icon = Icons.Rounded.ReceiptLong,
+                        icon = Icons.AutoMirrored.Rounded.ReceiptLong,
                         title = if (uiState.rowResults.isEmpty()) {
                             "Belum ada hasil proses"
                         } else {
                             "Tidak ada ID di filter ini"
                         },
                         message = if (uiState.rowResults.isEmpty()) {
-                            "Jalankan proses di tab Proses untuk melihat status foto per ID tiang."
+                            val indexedCount = uiState.selectedFolder?.totalPhotoCount
+                            if (indexedCount != null) {
+                                "$indexedCount foto terindeks. Jalankan proses di tab Proses untuk melihat status per ID tiang."
+                            } else {
+                                "Jalankan proses di tab Proses untuk melihat status foto per ID tiang."
+                            }
                         } else {
                             "Ubah filter ke 'Semua ID' atau 'Konsol Log' untuk melihat detail lainnya."
                         },
@@ -329,25 +334,42 @@ private fun RowResultCard(result: RowProcessResult) {
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     result.columns.forEach { col ->
-                        val bg = if (col.inserted) {
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                        } else {
-                            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
+                        val isError = !col.inserted && col.reason != null && col.reason != "foto tidak ditemukan"
+                        val bg = when {
+                            col.inserted -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                            isError -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f)
+                            else -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
                         }
-                        val fg = if (col.inserted) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onTertiaryContainer
+                        val fg = when {
+                            col.inserted -> MaterialTheme.colorScheme.onPrimaryContainer
+                            isError -> MaterialTheme.colorScheme.onErrorContainer
+                            else -> MaterialTheme.colorScheme.onTertiaryContainer
                         }
-                        val detail = if (col.inserted) {
-                            val cellLabel = col.anchorCell ?: col.columnLetter
-                            val kbLabel = if (col.sizeBytes > 0) " • ${PoleLogic.formatBytes(col.sizeBytes.toLong())}" else ""
-                            "$cellLabel: OK (${col.widthPx}×${col.heightPx}$kbLabel)"
-                        } else {
-                            "${col.columnLetter}: MISS"
+                        val detail = when {
+                            col.inserted -> {
+                                val cellLabel = col.anchorCell ?: col.columnLetter
+                                val kbLabel = if (col.sizeBytes > 0) " • ${PoleLogic.formatBytes(col.sizeBytes.toLong())}" else ""
+                                "$cellLabel: OK (${col.widthPx}×${col.heightPx}$kbLabel)"
+                            }
+                            isError -> "${col.columnLetter}: ERR"
+                            else -> "${col.columnLetter}: MISS"
                         }
                         MonoChip(text = detail, containerColor = bg, contentColor = fg)
                     }
+                }
+                val failureDetails = result.columns
+                    .filter { !it.inserted && !it.reason.isNullOrBlank() && it.reason != "foto tidak ditemukan" }
+                    .map { col ->
+                        val filePart = col.sourceFileName?.let { " ($it)" }.orEmpty()
+                        "${col.columnLetter}$filePart: ${col.reason}"
+                    }
+                    .distinct()
+                if (failureDetails.isNotEmpty()) {
+                    Text(
+                        text = failureDetails.take(3).joinToString("\n"),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
             }
         }
