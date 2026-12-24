@@ -60,16 +60,7 @@
 ---
 
 ## Unduh APK (Halaman Utama Repo)
-
-1. Push/sync repo ke GitHub.
-2. Pastikan **Settings → Actions → General → Workflow permissions** disetel ke **Read and write permissions**.
-3. Workflow **Build Android APK (Foto Tiang)** otomatis membangun APK dan mempublikasikan **`FotoTiang.apk`** ke **halaman utama repositori** pada bagian **Releases → Foto Tiang Final Release v2.0.0** (ditandai *Latest*).
-4. Unduh `FotoTiang.apk` dari Releases lalu pasang di perangkat Android Anda.
-
-- Build lokal: `./gradlew :app:assembleDebug`
-- Unit test: `./gradlew :app:testDebugUnitTest`
-
----
+## last update ya agar lancar di pakai 
 
 ## Penutup
 
