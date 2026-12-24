@@ -98,6 +98,11 @@ Folder Induk Foto/
 
 ## Catatan Build & Pemakaian
 
+- **Build otomatis via GitHub Actions**:
+  1. Push/sync repo ke GitHub.
+  2. Buka tab **Actions** di repositori GitHub Anda.
+  3. Workflow **Build Android APK (Foto Tiang)** akan berjalan otomatis saat *push* ke branch `main`/`master`, atau dapat dijalankan manual melalui tombol **Run workflow**.
+  4. Setelah selesai, unduh file APK pada bagian **Artifacts → FotoTiang-Android-APK**.
 - Untuk membangun APK Debug secara lokal:
   ```bash
   ./gradlew :app:assembleDebug
