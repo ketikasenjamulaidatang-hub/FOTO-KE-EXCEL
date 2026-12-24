@@ -82,12 +82,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectAssetProfile(profile: AssetProfile) {
         val currentSheets = _uiState.value.selectedWorkbook?.sheetNames.orEmpty()
-        val nextSheet = when {
-            currentSheets.contains(profile.defaultSheet) -> profile.defaultSheet
-            currentSheets.any { it.equals(profile.defaultSheet, ignoreCase = true) } ->
-                currentSheets.first { it.equals(profile.defaultSheet, ignoreCase = true) }
-            currentSheets.isEmpty() -> profile.defaultSheet
-            else -> _uiState.value.sheetName
+        val nextSheet = if (currentSheets.isEmpty()) {
+            profile.defaultSheet
+        } else {
+            XlsxEngine.findBestSheetName(currentSheets, profile.defaultSheet, profile.key)
         }
 
         val updatedRules = profile.toColumnRules()
@@ -177,8 +175,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val startRow = _uiState.value.startRowInput.toIntOrNull()
                         ?: _uiState.value.settings.startRow
                     val preferredSheet = _uiState.value.assetProfile.defaultSheet
+                    val profileKey = _uiState.value.assetProfile.key
                     val rules = _uiState.value.settings.columnRules
-                    val preview = XlsxEngine.inspectWorkbook(bytes, preferredSheet, startRow, rules)
+                    val preview = XlsxEngine.inspectWorkbook(bytes, preferredSheet, startRow, rules, profileKey)
                     Triple(name, bytes, preview)
                 }
 
@@ -443,21 +442,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
 
                         val rowByNorm = LinkedHashMap<String, MutableList<TargetItem>>()
-                        for (group in inspection.columnGroups) {
-                            for (r in startRow..inspection.maxRow) {
-                                val valText = inspection.cellValues[r to group.idColIndex]?.trim().orEmpty()
-                                if (valText.isNotEmpty()) {
-                                    val key = PoleLogic.normId(valText)
-                                    rowByNorm.getOrPut(key) { ArrayList() }.add(
-                                        TargetItem(
-                                            rowNum = r,
-                                            poleId = valText,
-                                            idColIndex = group.idColIndex,
-                                            colMap = group.columns,
-                                            isAppended = false,
+                        fun collectTargetsFromRow(minRow: Int) {
+                            rowByNorm.clear()
+                            for (group in inspection.columnGroups) {
+                                for (r in minRow..inspection.maxRow) {
+                                    val valText = inspection.cellValues[r to group.idColIndex]?.trim().orEmpty()
+                                    if (valText.isNotEmpty() && !PoleLogic.isIdColumnHeader(valText)) {
+                                        val key = PoleLogic.normId(valText)
+                                        if (key.isEmpty()) continue
+                                        rowByNorm.getOrPut(key) { ArrayList() }.add(
+                                            TargetItem(
+                                                rowNum = r,
+                                                poleId = valText,
+                                                idColIndex = group.idColIndex,
+                                                colMap = group.columns,
+                                                isAppended = false,
+                                            )
                                         )
-                                    )
+                                    }
                                 }
+                            }
+                        }
+                        collectTargetsFromRow(startRow)
+                        // If a separate Tiang 7m/9m/ODC/ODP workbook starts its IDs on a different row
+                        // than `startRow`, fall back to scanning from row 2 (skipping header labels).
+                        if (rowByNorm.isEmpty() && inspection.maxRow >= 2 && state.mode == ProcessMode.BATCH) {
+                            val fallbackMin = inspection.rowById.values.minOrNull() ?: 2
+                            collectTargetsFromRow(fallbackMin)
+                            if (rowByNorm.isNotEmpty()) {
+                                appendLogThreadSafe(
+                                    LogLevel.INFO,
+                                    "Baris awal otomatis disesuaikan ke baris $fallbackMin (${rowByNorm.size} ID ditemukan).",
+                                )
                             }
                         }
 
@@ -502,16 +518,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
 
-                        // Build keyword lookup map combining custom ColumnRules + active AssetProfile defaults
+                        // Build keyword lookup map merging custom ColumnRules with active AssetProfile defaults
+                        // so newly added keywords like ODC/ODP "terbuka"/"tertutup" are never masked by older saved rules.
                         val keywordByCategory = HashMap<String, List<String>>()
                         for ((cat, kws) in state.assetProfile.defaultKeywords) {
                             keywordByCategory[cat] = kws
                         }
                         for (rule in rules) {
-                            keywordByCategory[rule.resolvedCategory] = rule.keywords
+                            val cat = rule.resolvedCategory
+                            val defaults = state.assetProfile.defaultKeywords[cat].orEmpty()
+                            keywordByCategory[cat] = (rule.keywords + defaults).distinct()
                         }
                         val titleByCategory = mapOf(
                             "aksesoris" to "Aksesoris",
+                            "terbuka" to "Terbuka",
+                            "tertutup" to "Tertutup",
                             "label" to "Label",
                             "pondasi" to "Pondasi",
                             "full" to "Full",

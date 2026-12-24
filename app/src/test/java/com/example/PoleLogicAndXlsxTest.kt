@@ -230,4 +230,89 @@ class PoleLogicAndXlsxTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun odcAndOdp_matchTerbukaTertutupWithoutPrefixCollision() {
+        val index = listOf(
+            photo("ODC_terbuka.jpg", "ODC/WI-RBG-CJ.KNM-001", 100L, "odc_open"),
+            photo("ODC_tertutup.jpg", "ODC/WI-RBG-CJ.KNM-001", 200L, "odc_close"),
+            photo("IMG_001.jpg", "ODP/WI-RBG-CJ.KNM-001-L1/Terbuka", 300L, "l1_open"),
+            photo("IMG_002.jpg", "ODP/WI-RBG-CJ.KNM-001-L1/Tertutup", 400L, "l1_close"),
+            photo("WI-RBG-CJ.KNM-001-L2_buka.jpg", "ODP", 500L, "l2_open"),
+            photo("WI-RBG-CJ.KNM-001-L2_tutup.jpg", "ODP", 600L, "l2_close"),
+            photo("WI-RBG-CJ.KNM-001-L3_open.jpg", "ODP", 700L, "l3_open"),
+            photo("WI-RBG-CJ.KNM-001-L3_close.jpg", "ODP", 800L, "l3_close"),
+            photo("WI-RBG-CJ.KNM-001-L4_terbuka.jpg", "ODP", 900L, "l4_open"),
+            photo("WI-RBG-CJ.KNM-001-L4_tertutup.jpg", "ODP", 1000L, "l4_close"),
+        )
+
+        val odcKw = AssetProfile.ODC.defaultKeywords
+        val odpKw = AssetProfile.ODP.defaultKeywords
+
+        assertEquals(
+            "ODC_terbuka.jpg",
+            PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001", odcKw.getValue("terbuka"))?.name,
+        )
+        assertEquals(
+            "ODC_tertutup.jpg",
+            PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001", odcKw.getValue("tertutup"))?.name,
+        )
+        // Ensure ODC `WI-RBG-CJ.KNM-001` NEVER picks ODP `-L1..L4` files!
+        assertEquals(2, PoleLogic.photosForId(index, "WI-RBG-CJ.KNM-001").size)
+        val odpOnly = index.filter { it.parentName.startsWith("ODP") }
+        assertNull(PoleLogic.chooseBestIndexedPhoto(odpOnly, "WI-RBG-CJ.KNM-001", odcKw.getValue("terbuka")))
+
+        assertEquals("IMG_001.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L1", odpKw.getValue("terbuka"))?.name)
+        assertEquals("IMG_002.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L1", odpKw.getValue("tertutup"))?.name)
+        assertEquals("WI-RBG-CJ.KNM-001-L2_buka.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L2", odpKw.getValue("terbuka"))?.name)
+        assertEquals("WI-RBG-CJ.KNM-001-L2_tutup.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L2", odpKw.getValue("tertutup"))?.name)
+        assertEquals("WI-RBG-CJ.KNM-001-L3_open.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L3", odpKw.getValue("terbuka"))?.name)
+        assertEquals("WI-RBG-CJ.KNM-001-L3_close.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L3", odpKw.getValue("tertutup"))?.name)
+        assertEquals("WI-RBG-CJ.KNM-001-L4_terbuka.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L4", odpKw.getValue("terbuka"))?.name)
+        assertEquals("WI-RBG-CJ.KNM-001-L4_tertutup.jpg", PoleLogic.chooseBestIndexedPhoto(index, "WI-RBG-CJ.KNM-001-L4", odpKw.getValue("tertutup"))?.name)
+    }
+
+    @Test
+    fun tiang7And9_andOdcOdp_headersAndSheetsAreRecognizedCleanly() {
+        assertTrue(PoleLogic.isIdColumnHeader("ID TIANG"))
+        assertTrue(PoleLogic.isIdColumnHeader("ID TIANG 7M"))
+        assertTrue(PoleLogic.isIdColumnHeader("ID TIANG 9M"))
+        assertTrue(PoleLogic.isIdColumnHeader("ID ODC"))
+        assertTrue(PoleLogic.isIdColumnHeader("ID ODP"))
+        assertTrue(PoleLogic.isIdColumnHeader("KODE ODP"))
+
+        assertEquals("terbuka", PoleLogic.categoryForHeader("FOTO ODC TERBUKA"))
+        assertEquals("tertutup", PoleLogic.categoryForHeader("FOTO ODC TERTUTUP"))
+        assertEquals("terbuka", PoleLogic.categoryForHeader("ODP TERBUKA"))
+        assertEquals("tertutup", PoleLogic.categoryForHeader("ODP TERTUTUP"))
+
+        assertEquals(
+            "PHOTO TIANG 7m",
+            XlsxEngine.findBestSheetName(listOf("COVER", "PHOTO TIANG 7m"), AssetProfile.TIANG_7M.defaultSheet, AssetProfile.TIANG_7M.key),
+        )
+        assertEquals(
+            "TIANG 9M",
+            XlsxEngine.findBestSheetName(listOf("COVER", "TIANG 9M"), AssetProfile.TIANG_9M.defaultSheet, AssetProfile.TIANG_9M.key),
+        )
+        assertEquals(
+            "PHOTO ODC",
+            XlsxEngine.findBestSheetName(listOf("COVER", "PHOTO ODC"), AssetProfile.ODC.defaultSheet, AssetProfile.ODC.key),
+        )
+        assertEquals(
+            "ODP",
+            XlsxEngine.findBestSheetName(listOf("COVER", "ODP"), AssetProfile.ODP.defaultSheet, AssetProfile.ODP.key),
+        )
+
+        // Separate ODP template with Terbuka/Tertutup headers & IDs starting at row 5
+        val odpTemplate = XlsxEngine.createSampleTemplate(
+            sheetName = "FOTO ODP",
+            startRow = 5,
+            rules = AssetProfile.ODP.toColumnRules(),
+            sampleIds = listOf("WI-RBG-CJ.KNM-001-L1", "WI-RBG-CJ.KNM-001-L2"),
+        )
+        val insp = XlsxEngine.readSheetInspection(odpTemplate, "FOTO ODP", startRow = 10, fallbackRules = AssetProfile.ODP.toColumnRules())
+        assertEquals(listOf("WI-RBG-CJ.KNM-001-L1", "WI-RBG-CJ.KNM-001-L2"), insp.rowById.keys.toList())
+        assertEquals("B", insp.columnGroups.first().columns["terbuka"])
+        assertEquals("C", insp.columnGroups.first().columns["tertutup"])
+    }
 }

@@ -88,10 +88,12 @@ enum class AssetProfile(
         label = "ODC",
         defaultSheet = "FOTO ODC",
         defaultKeywords = mapOf(
-            "aksesoris" to listOf("dalam", "port", "splitter", "panel", "aksesoris"),
-            "label" to listOf("label", "qr", "id", "nama"),
-            "pondasi" to listOf("pondasi", "pedestal", "bawah", "mounting"),
-            "full" to listOf("full", "luar", "keseluruhan", "site", "lokasi"),
+            "terbuka" to listOf("terbuka", "buka", "open", "door open", "pintu buka", "odc terbuka", "dalam", "inner"),
+            "tertutup" to listOf("tertutup", "tutup", "close", "closed", "door close", "pintu tutup", "odc tertutup", "luar", "outer"),
+            "aksesoris" to listOf("dalam", "port", "splitter", "panel", "aksesoris", "asesoris", "acc", "terbuka", "buka", "open"),
+            "label" to listOf("label", "qr", "barcode", "id", "nama"),
+            "pondasi" to listOf("pondasi", "fondasi", "pedestal", "bawah", "mounting"),
+            "full" to listOf("full", "luar", "keseluruhan", "site", "lokasi", "tertutup", "tutup", "close", "closed"),
         ),
     ),
     ODP(
@@ -99,19 +101,29 @@ enum class AssetProfile(
         label = "ODP",
         defaultSheet = "FOTO ODP",
         defaultKeywords = mapOf(
-            "aksesoris" to listOf("dalam", "port", "adapter", "splitter", "aksesoris"),
-            "label" to listOf("label", "qr", "id", "nama"),
-            "pondasi" to listOf("tiang", "klem", "mounting", "pondasi"),
-            "full" to listOf("full", "luar", "keseluruhan", "site", "lokasi"),
+            "terbuka" to listOf("terbuka", "buka", "open", "door open", "pintu buka", "odp terbuka", "dalam", "inner"),
+            "tertutup" to listOf("tertutup", "tutup", "close", "closed", "door close", "pintu tutup", "odp tertutup", "luar", "outer"),
+            "aksesoris" to listOf("dalam", "port", "adapter", "splitter", "aksesoris", "asesoris", "acc", "terbuka", "buka", "open"),
+            "label" to listOf("label", "qr", "barcode", "id", "nama"),
+            "pondasi" to listOf("tiang", "klem", "mounting", "pondasi", "fondasi"),
+            "full" to listOf("full", "luar", "keseluruhan", "site", "lokasi", "tertutup", "tutup", "close", "closed"),
         ),
     );
 
-    fun toColumnRules(): List<ColumnRule> = listOf(
-        ColumnRule("B", "Aksesoris", defaultKeywords["aksesoris"].orEmpty(), categoryKey = "aksesoris"),
-        ColumnRule("C", "Label", defaultKeywords["label"].orEmpty(), categoryKey = "label"),
-        ColumnRule("D", "Pondasi", defaultKeywords["pondasi"].orEmpty(), categoryKey = "pondasi"),
-        ColumnRule("E", "Full", defaultKeywords["full"].orEmpty(), categoryKey = "full"),
-    )
+    fun toColumnRules(): List<ColumnRule> = when (this) {
+        ODC, ODP -> listOf(
+            ColumnRule("B", "Terbuka", defaultKeywords["terbuka"].orEmpty(), categoryKey = "terbuka"),
+            ColumnRule("C", "Tertutup", defaultKeywords["tertutup"].orEmpty(), categoryKey = "tertutup"),
+            ColumnRule("D", "Label", defaultKeywords["label"].orEmpty(), categoryKey = "label"),
+            ColumnRule("E", "Full", defaultKeywords["full"].orEmpty(), categoryKey = "full"),
+        )
+        else -> listOf(
+            ColumnRule("B", "Aksesoris", defaultKeywords["aksesoris"].orEmpty(), categoryKey = "aksesoris"),
+            ColumnRule("C", "Label", defaultKeywords["label"].orEmpty(), categoryKey = "label"),
+            ColumnRule("D", "Pondasi", defaultKeywords["pondasi"].orEmpty(), categoryKey = "pondasi"),
+            ColumnRule("E", "Full", defaultKeywords["full"].orEmpty(), categoryKey = "full"),
+        )
+    }
 }
 
 data class ColumnRule(

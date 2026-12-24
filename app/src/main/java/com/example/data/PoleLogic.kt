@@ -68,15 +68,18 @@ object PoleLogic {
         for (photo in photoIndex) {
             if (photo.ext.lowercase() !in SUPPORTED_EXTENSIONS) continue
             if (photo.documentUri.toString() in excludeUris) continue
-            val matchesId = photo.parentNorm.contains(target) || photo.stemNorm.contains(target)
+
+            val parentSegmentsLower = photo.parentName.lowercase().split('/')
+            val exactSegMatch = parentSegmentsLower.any { normId(it) == target }
+            val matchesId = exactSegMatch ||
+                matchesIdBoundary(photo.parentName, target) ||
+                matchesIdBoundary(photo.stem, target)
             if (!matchesId) continue
 
-            val parentLower = photo.parentName.lowercase()
-            val parentSegmentsLower = parentLower.split('/')
             val matchesKeyword = normalizedKeywords.any { kw ->
-                photo.stemLower.contains(kw) ||
+                keywordMatchesText(photo.stemLower, kw) ||
                     parentSegmentsLower.any { seg ->
-                        seg.isNotEmpty() && normId(seg) != target && seg.contains(kw)
+                        seg.isNotEmpty() && normId(seg) != target && keywordMatchesText(seg, kw)
                     }
             }
             if (matchesKeyword) {
@@ -88,11 +91,11 @@ object PoleLogic {
         return candidates.maxWithOrNull(
             compareBy<ScannedPhoto>(
                 {
-                    val firstSegNorm = normId(it.parentName.substringBefore('/'))
-                    val lastSegNorm = normId(it.parentName.substringAfterLast('/'))
+                    val segs = it.parentName.split('/')
                     when {
-                        lastSegNorm == target || firstSegNorm == target -> 2
-                        it.parentNorm.contains(target) -> 1
+                        segs.any { seg -> normId(seg) == target } -> 3
+                        matchesIdBoundary(it.parentName, target) -> 2
+                        matchesIdBoundary(it.stem, target) -> 1
                         else -> 0
                     }
                 },
@@ -102,11 +105,92 @@ object PoleLogic {
         )
     }
 
-    /** Returns photos belonging to the normalized ID (used for helpful diagnostic logs when keywords miss). */
+    /** Returns photos belonging to the normalized ID (boundary-safe so ODC `001` skips ODP `001-L1..L4`). */
     fun photosForId(photoIndex: List<ScannedPhoto>, idTiang: String): List<ScannedPhoto> {
         val target = normId(idTiang)
         if (target.isEmpty()) return emptyList()
-        return photoIndex.filter { it.parentNorm.contains(target) || it.stemNorm.contains(target) }
+        return photoIndex.filter { photo ->
+            photo.parentName.split('/').any { normId(it) == target } ||
+                matchesIdBoundary(photo.parentName, target) ||
+                matchesIdBoundary(photo.stem, target)
+        }
+    }
+
+    /**
+     * Boundary-safe O(n) normalized ID match:
+     * - Matches `WI-RBG-CJ.KNM-001` against `WI-RBG-CJ.KNM-001`, `WI-RBG-CJ.KNM-001_terbuka.jpg`,
+     *   or `WI-RBG-CJ.KNM-001/ODC TERBUKA.jpg`.
+     * - Rejects child ODP suffixes like `WI-RBG-CJ.KNM-001-L1`..`L4` when searching for ODC `001`.
+     * - Rejects extra glued digits/letters like `BLA-W1-0700012`.
+     */
+    fun matchesIdBoundary(rawText: String, targetNorm: String): Boolean {
+        if (rawText.isEmpty() || targetNorm.isEmpty()) return false
+        val len = rawText.length
+        val tLen = targetNorm.length
+        var start = 0
+        while (start < len) {
+            val ch = rawText[start]
+            if (!ch.isLetterOrDigit() || ch.lowercaseChar() != targetNorm[0]) {
+                start++
+                continue
+            }
+            // Must begin at a token boundary
+            if (start > 0 && rawText[start - 1].isLetterOrDigit()) {
+                start++
+                continue
+            }
+            var j = start
+            var k = 0
+            while (j < len && k < tLen) {
+                val c = rawText[j]
+                if (c.isLetterOrDigit()) {
+                    if (c.lowercaseChar() != targetNorm[k]) break
+                    k++
+                    j++
+                } else if (k > 0) {
+                    j++
+                } else {
+                    break
+                }
+            }
+            if (k == tLen) {
+                if (j >= len) return true
+                val next = rawText[j]
+                if (next.isLetterOrDigit()) {
+                    // Glued alphanumeric suffix (e.g., 001L1 or 0700012) -> reject
+                    start++
+                    continue
+                }
+                // Separator found: peek at next token to guard against child ODP `-L1`..`-L99`
+                var p = j
+                while (p < len && !rawText[p].isLetterOrDigit()) p++
+                if (p >= len) return true
+                var tokenEnd = p
+                while (tokenEnd < len && rawText[tokenEnd].isLetterOrDigit()) tokenEnd++
+                val nextToken = rawText.substring(p, tokenEnd).lowercase()
+                if (CHILD_SUFFIX_REGEX.matches(nextToken)) {
+                    start++
+                    continue
+                }
+                return true
+            }
+            start++
+        }
+        return false
+    }
+
+    private val CHILD_SUFFIX_REGEX = Regex("^l\\d+$")
+
+    private fun keywordMatchesText(textLower: String, kw: String): Boolean {
+        if (kw.isEmpty()) return false
+        if (textLower.contains(kw)) return true
+        // Match normalized phrase variations (`door open` vs `door_open` vs `door-open`)
+        if (kw.contains(' ') || kw.contains('_') || kw.contains('-')) {
+            val kwCompact = kw.replace(Regex("[\\s_\\-]+"), "")
+            val textCompact = textLower.replace(Regex("[\\s_\\-]+"), "")
+            if (kwCompact.length >= 4 && textCompact.contains(kwCompact)) return true
+        }
+        return false
     }
 
     private fun scoreKeywordMatch(stemLower: String, parentLower: String, keywords: List<String>): Int {
@@ -118,9 +202,9 @@ object PoleLogic {
                 best = max(best, 4)
             } else if (kwNormalized in tokens || tokens.contains(kw)) {
                 best = max(best, 3)
-            } else if (stemLower.contains(kw)) {
+            } else if (keywordMatchesText(stemLower, kw)) {
                 best = max(best, 2)
-            } else if (parentLower.contains(kw)) {
+            } else if (keywordMatchesText(parentLower, kw)) {
                 best = max(best, 1)
             }
         }
@@ -168,13 +252,55 @@ object PoleLogic {
     fun categoryForHeader(rawValue: String): String? {
         val value = rawValue.trim().lowercase()
         if (value.isEmpty()) return null
+        val tokens = value.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
         return when {
-            listOf("aksesoris", "asesoris", "port", "splitter", "panel", "dalam").any { it in value } -> "aksesoris"
-            listOf("pondasi", "fondasi", "pedestal", "klem", "mounting").any { it in value } -> "pondasi"
-            listOf("full", "keseluruhan", "luar", "lokasi").any { it in value } -> "full"
-            listOf("label", "qr").any { it in value } -> "label"
+            listOf("terbuka", "pintu buka", "door open", "buka", "open").any { it in value } -> "terbuka"
+            listOf("tertutup", "pintu tutup", "door close", "tutup", "closed", "close").any { it in value } -> "tertutup"
+            listOf("aksesoris", "asesoris", "accessories", "port", "splitter", "panel", "dalam").any { it in value } ||
+                "acc" in tokens -> "aksesoris"
+            listOf("pondasi", "fondasi", "foundation", "pedestal", "klem", "mounting").any { it in value } -> "pondasi"
+            listOf("full", "keseluruhan", "overall", "luar", "lokasi").any { it in value } -> "full"
+            listOf("label", "qr", "barcode").any { it in value } -> "label"
             else -> null
         }
+    }
+
+    /** Recognizes ID column headers across Tiang 6m/7m/8m/9m, ODC, and ODP Excel templates. */
+    fun isIdColumnHeader(rawValue: String): Boolean {
+        val n = normId(rawValue)
+        if (n.isEmpty()) return false
+        return n in ID_HEADER_KEYS ||
+            n.startsWith("idtiang") ||
+            n.startsWith("idodc") ||
+            n.startsWith("idodp") ||
+            n.startsWith("kodeodc") ||
+            n.startsWith("kodeodp") ||
+            n.startsWith("kodetiang")
+    }
+
+    private val ID_HEADER_KEYS = setOf(
+        "idtiang", "kodetiang", "notiang", "nomortiang",
+        "idpole", "poleid", "kodepole",
+        "idodc", "kodeodc", "odcid", "namaodc", "noodc",
+        "idodp", "kodeodp", "odpid", "namaodp", "noodp",
+        "siteid", "idaset", "idasset", "kodeaset", "kodeasset",
+        "id",
+    )
+
+    /** Scores how well an Excel sheet name matches an asset profile key (e.g., `TIANG 7m`, `ODC`, `ODP`). */
+    fun scoreSheetNameForProfile(sheetName: String, profileKey: String): Int {
+        val sNorm = normId(sheetName)
+        val pNorm = normId(profileKey)
+        if (sNorm.isEmpty() || pNorm.isEmpty()) return 0
+        if (sNorm == "foto$pNorm" || sNorm == "photo$pNorm") return 100
+        if (sNorm == pNorm) return 90
+        if (sNorm.contains(pNorm)) return 75
+        // Match numeric height for poles (e.g. `TIANG 7m` vs `PHOTO 7M`)
+        val digits = Regex("(\\d+)m").find(pNorm)?.groupValues?.get(1)
+        if (digits != null) {
+            if (Regex("(?:^|[^0-9])${digits}m(?:$|[^a-z0-9])").containsMatchIn(sheetName.lowercase())) return 65
+        }
+        return 0
     }
 
     fun computeCenteredOffsetPx(

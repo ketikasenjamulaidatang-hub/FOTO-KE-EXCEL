@@ -136,22 +136,32 @@ object XlsxEngine {
         return baos.toByteArray()
     }
 
+    fun findBestSheetName(sheetNames: List<String>, preferredSheet: String, profileKey: String = ""): String {
+        if (sheetNames.isEmpty()) return preferredSheet
+        sheetNames.firstOrNull { it == preferredSheet }?.let { return it }
+        sheetNames.firstOrNull { it.equals(preferredSheet, ignoreCase = true) }?.let { return it }
+        val keyHint = profileKey.ifBlank {
+            preferredSheet.replace(Regex("(?i)^(foto|photo)\\s+"), "").trim()
+        }
+        val scored = sheetNames
+            .map { name -> name to PoleLogic.scoreSheetNameForProfile(name, keyHint) }
+            .filter { it.second > 0 }
+            .maxByOrNull { it.second }
+        return scored?.first ?: sheetNames.first()
+    }
+
     fun inspectWorkbook(
         xlsxBytes: ByteArray,
         preferredSheet: String,
         startRow: Int,
         fallbackRules: List<ColumnRule> = ColumnRule.DEFAULT_RULES,
+        profileKey: String = "",
     ): WorkbookPreview {
         val entries = readZipEntries(xlsxBytes)
         val sheetPaths = parseWorkbookSheets(entries)
         val names = sheetPaths.keys.toList()
         require(names.isNotEmpty()) { "File Excel tidak memiliki sheet." }
-        val chosenSheet = when {
-            names.contains(preferredSheet) -> preferredSheet
-            names.any { it.equals(preferredSheet, ignoreCase = true) } ->
-                names.first { it.equals(preferredSheet, ignoreCase = true) }
-            else -> names.first()
-        }
+        val chosenSheet = findBestSheetName(names, preferredSheet, profileKey)
         val inspection = readSheetInspection(entries, chosenSheet, startRow, fallbackRules)
         return WorkbookPreview(
             sheetNames = names,
@@ -323,13 +333,27 @@ object XlsxEngine {
             fallbackRules = fallbackRules,
         )
 
-        // Collect all unique IDs across detected ID columns (for preview counts)
+        // Collect all unique IDs across detected ID columns (for preview counts).
+        // If requested startRow yields no IDs (e.g., separate ODC/ODP/Tiang 7m/9m template
+        // starts at row 5, 8, or 11), fall back to scanning from row 2 skipping detected header rows.
         val rowById = LinkedHashMap<String, Int>()
         for (group in columnGroups) {
             for (r in startRow..maxRow) {
                 val value = cellValues[r to group.idColIndex]?.trim().orEmpty()
-                if (value.isNotEmpty() && !rowById.containsKey(value)) {
+                if (value.isNotEmpty() && !PoleLogic.isIdColumnHeader(value) && !rowById.containsKey(value)) {
                     rowById[value] = r
+                }
+            }
+        }
+        if (rowById.isEmpty() && maxRow >= 2) {
+            val headerRow = detectHeaderRowIndex(cellValues, maxRow, maxCol)
+            val fallbackStart = (headerRow + 1).coerceAtLeast(2)
+            for (group in columnGroups) {
+                for (r in fallbackStart..maxRow) {
+                    val value = cellValues[r to group.idColIndex]?.trim().orEmpty()
+                    if (value.isNotEmpty() && !PoleLogic.isIdColumnHeader(value) && !rowById.containsKey(value)) {
+                        rowById[value] = r
+                    }
                 }
             }
         }
@@ -350,6 +374,27 @@ object XlsxEngine {
         )
     }
 
+    private fun detectHeaderRowIndex(
+        cellValues: Map<Pair<Int, Int>, String>,
+        maxRow: Int,
+        maxCol: Int,
+    ): Int {
+        var lastHeaderRow = 0
+        val upper = minOf(maxRow, 20)
+        for (r in 1..upper) {
+            var rowHasId = false
+            var rowHasCat = false
+            for (c in 0 until maxCol) {
+                val value = cellValues[r to c]?.trim().orEmpty()
+                if (value.isEmpty()) continue
+                if (PoleLogic.isIdColumnHeader(value)) rowHasId = true
+                if (PoleLogic.categoryForHeader(value) != null) rowHasCat = true
+            }
+            if (rowHasId || rowHasCat) lastHeaderRow = r
+        }
+        return lastHeaderRow
+    }
+
     private fun detectColumnGroups(
         cellValues: Map<Pair<Int, Int>, String>,
         maxRow: Int,
@@ -366,22 +411,38 @@ object XlsxEngine {
 
         data class HeaderCell(val row: Int, val col: Int, val value: String)
 
-        val headers = ArrayList<HeaderCell>()
-        for (r in searchRows.sorted()) {
-            if (r > maxRow) continue
-            for (c in 0 until maxCol) {
-                val value = cellValues[r to c]?.trim()?.lowercase().orEmpty()
-                if (value.isNotEmpty()) {
-                    headers.add(HeaderCell(r, c, value))
+        fun collectHeaders(rows: Collection<Int>): List<HeaderCell> {
+            val list = ArrayList<HeaderCell>()
+            for (r in rows.sorted()) {
+                if (r > maxRow) continue
+                for (c in 0 until maxCol) {
+                    val value = cellValues[r to c]?.trim()?.lowercase().orEmpty()
+                    if (value.isNotEmpty()) {
+                        list.add(HeaderCell(r, c, value))
+                    }
                 }
             }
+            return list
         }
 
-        val idCols = headers
-            .filter { PoleLogic.normId(it.value) == "idtiang" }
+        var headers = collectHeaders(searchRows)
+        var idCols = headers
+            .filter { PoleLogic.isIdColumnHeader(it.value) }
             .map { it.col }
             .distinct()
             .sorted()
+
+        // If ID header wasn't found in rows 6..10, scan rows 1..max(15, startRow) so
+        // separate Tiang 7m/9m/ODC/ODP templates with earlier/later headers still match!
+        if (idCols.isEmpty()) {
+            val expandedRows = (1..minOf(maxRow, max(15, startRow))).toList()
+            headers = collectHeaders(expandedRows)
+            idCols = headers
+                .filter { PoleLogic.isIdColumnHeader(it.value) }
+                .map { it.col }
+                .distinct()
+                .sorted()
+        }
 
         if (idCols.isEmpty()) {
             val cols = LinkedHashMap<String, String>()
@@ -391,19 +452,21 @@ object XlsxEngine {
                     cols[cat] = PoleLogic.indexToColumnLetter(h.col)
                 }
             }
-            // Fallback to configured rules / standard B..E
-            for (rule in fallbackRules) {
-                val cat = rule.resolvedCategory
-                cols.putIfAbsent(cat, rule.columnLetter.uppercase())
-            }
-            val defaults = linkedMapOf(
-                "aksesoris" to "B",
-                "label" to "C",
-                "pondasi" to "D",
-                "full" to "E",
-            )
-            for ((cat, col) in defaults) {
-                cols.putIfAbsent(cat, col)
+            // Only inject fallback rules if no photo headers were recognized at all
+            if (cols.isEmpty()) {
+                for (rule in fallbackRules) {
+                    val cat = rule.resolvedCategory
+                    cols.putIfAbsent(cat, rule.columnLetter.uppercase())
+                }
+                val defaults = linkedMapOf(
+                    "aksesoris" to "B",
+                    "label" to "C",
+                    "pondasi" to "D",
+                    "full" to "E",
+                )
+                for ((cat, col) in defaults) {
+                    cols.putIfAbsent(cat, col)
+                }
             }
             return listOf(DetectedColumnGroup(idColIndex = 0, columns = orderedCategoryMap(cols)))
         }
@@ -424,14 +487,24 @@ object XlsxEngine {
             for ((cat, pair) in bestByCategory) {
                 mapped[cat] = PoleLogic.indexToColumnLetter(pair.second)
             }
-            groups.add(DetectedColumnGroup(idColIndex = idCol, columns = orderedCategoryMap(mapped)))
+            // Keep group only if it actually has photo columns, or fallback if single group
+            if (mapped.isNotEmpty() || idCols.size == 1) {
+                if (mapped.isEmpty()) {
+                    for (rule in fallbackRules) {
+                        mapped.putIfAbsent(rule.resolvedCategory, rule.columnLetter.uppercase())
+                    }
+                }
+                groups.add(DetectedColumnGroup(idColIndex = idCol, columns = orderedCategoryMap(mapped)))
+            }
         }
-        return groups
+        return groups.ifEmpty {
+            listOf(DetectedColumnGroup(idColIndex = idCols.first(), columns = orderedCategoryMap(fallbackRules.associate { it.resolvedCategory to it.columnLetter.uppercase() })))
+        }
     }
 
     private fun orderedCategoryMap(raw: Map<String, String>): LinkedHashMap<String, String> {
         val ordered = LinkedHashMap<String, String>()
-        val preferredOrder = listOf("aksesoris", "label", "pondasi", "full")
+        val preferredOrder = listOf("aksesoris", "terbuka", "tertutup", "label", "pondasi", "full")
         for (cat in preferredOrder) {
             raw[cat]?.let { ordered[cat] = it }
         }

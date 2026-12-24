@@ -48,6 +48,12 @@ jobs:
       - name: Run unit tests & build Debug APK
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
+      - name: Read app version
+        id: version
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n1)
+          echo "name=${VER:-2.0.0}" >> "$GITHUB_OUTPUT"
+
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk FotoTiang.apk
 
@@ -61,12 +67,21 @@ jobs:
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: "Foto Tiang (Latest APK)"
+          tag_name: "v${{ steps.version.outputs.name }}"
+          name: "Foto Tiang Final Release v${{ steps.version.outputs.name }}"
           body: |
-            Build APK otomatis untuk **Foto Tiang**.
-            Dibuat oleh **ewith revenge** untuk pemakaian pribadi.
+            ## Final Rilis v${{ steps.version.outputs.name }} — Sudah FIX & Siap Dipakai
 
-            Unduh **`FotoTiang.apk`** di bawah ini lalu pasang di perangkat Android Anda.
+            Rilis final **Foto Tiang** sudah **fix dan siap digunakan** untuk para **Mitra Starlite** maupun pemakaian pribadi (**dibuat oleh ewith revenge**).
+
+            ### Catatan Penting Penggunaan (Template 2026)
+            - **Sudah kompatibel dengan Template 2026** (Tiang 6m, Tiang 7m, Tiang 9m, ODC, dan ODP).
+            - **Wajib pisahkan tiap sheet menjadi file `.xlsx` sendiri** (misalnya file terpisah untuk Tiang 6m, Tiang 7m, Tiang 9m, ODC, dan ODP) agar proses lebih mudah, cepat, dan akurat.
+            - **Perbaikan yang sudah selesai**:
+              - Pembacaan file foto di folder bersarang, format HEIC/WebP/EXIF, dan pelaporan error yang jelas.
+              - Dukungan foto **terbuka & tertutup** untuk **ODC (`WI-RBG-CJ.KNM-001`)** dan **ODP (`WI-RBG-CJ.KNM-001-L1` s/d `L4`)** tanpa tertukar kode.
+              - Deteksi otomatis sheet, header ID, dan baris awal pada file terpisah Tiang 7m, Tiang 9m, ODC, dan ODP (Tiang 6m tetap aman seperti sebelumnya).
+
+            Unduh **`FotoTiang.apk`** di bawah ini lalu pasang di perangkat Android Anda. Semoga bermanfaat!
           files: FotoTiang.apk
           make_latest: "true"
