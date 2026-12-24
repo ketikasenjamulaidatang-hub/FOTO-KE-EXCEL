@@ -98,11 +98,11 @@ Folder Induk Foto/
 
 ## Catatan Build & Pemakaian
 
-- **Build otomatis via GitHub Actions**:
+- **Unduh APK langsung dari halaman awal repo (Releases)**:
   1. Push/sync repo ke GitHub.
-  2. Buka tab **Actions** di repositori GitHub Anda.
-  3. Workflow **Build Android APK (Foto Tiang)** akan berjalan otomatis saat *push* ke branch `main`/`master`, atau dapat dijalankan manual melalui tombol **Run workflow**.
-  4. Setelah selesai, unduh file APK pada bagian **Artifacts → FotoTiang-Android-APK**.
+  2. Pastikan **Settings → Actions → General → Workflow permissions** disetel ke **Read and write permissions**.
+  3. Workflow **Build Android APK (Foto Tiang)** akan berjalan otomatis saat *push* ke `main`/`master` atau lewat tab **Actions → Run workflow**.
+  4. Setelah selesai, **`FotoTiang.apk`** otomatis muncul di **halaman awal repositori** pada bagian **Releases → Foto Tiang (Latest APK)** (dan tetap tersedia di **Actions → Artifacts**).
 - Untuk membangun APK Debug secara lokal:
   ```bash
   ./gradlew :app:assembleDebug
