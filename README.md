@@ -1,7 +1,7 @@
 # Foto Tiang — Final Release v2.0.0
 
 > **Status: FINAL RILIS (v2.0.0) — Sudah FIX & Siap Dipakai**
-> **Untuk: Para Mitra Starlite & pemakaian pribadi**
+> **Untuk: pemakaian pribadi**
 > **Dibuat oleh: ewith revenge**
 
 **Foto Tiang** adalah aplikasi Android (Kotlin & Jetpack Compose) untuk menyisipkan foto dokumentasi aset FTTH (**TIANG 6m, 7m, 8m, 9m, ODC, dan ODP**) ke dalam template Excel (`.xlsx`) secara otomatis, cepat, dan 100% **offline** langsung dari HP tanpa perlu internet atau server tambahan.
@@ -24,9 +24,9 @@
 
 ## Yang Sudah Diperbaiki di Final Rilis v2.0.0
 
-- **Tiang 6m (`BLA-W1-060001`)**: Tetap stabil dan akurat seperti sebelumnya.
-- **Tiang 7m (`BLA-W1-070001`) & Tiang 9m (`BLA-W1-090001`)**: Deteksi otomatis nama sheet, header ID (`ID TIANG`, `ID TIANG 7M/9M`, `KODE TIANG`, dll.), dan baris awal pada file `.xlsx` terpisah.
-- **ODC (`WI-RBG-CJ.KNM-001`) & ODP (`WI-RBG-CJ.KNM-001-L1` s/d `L4`)**:
+- **Tiang 6m (`.............`)**: Tetap stabil dan akurat seperti sebelumnya.
+- **Tiang 7m (`........`) & Tiang 9m (`BLA-W1-090001`)**: Deteksi otomatis nama sheet, header ID (`ID TIANG`, `ID TIANG 7M/9M`, `KODE TIANG`, dll.), dan baris awal pada file `.xlsx` terpisah.
+- **ODC (`........`) & ODP (`...........-L1` s/d `L4`)**:
   - Mendukung penuh kategori dan kata kunci foto **terbuka / tertutup** (`terbuka`, `buka`, `open`, `tertutup`, `tutup`, `close`, `closed`).
   - Deteksi header kolom ID (`ID ODC`, `ID ODP`, `KODE ODC`, `KODE ODP`) serta pencegahan bentrok kode antara ODC induk (`-001`) dan ODP turunan (`-001-L1` s/d `L4`).
 - **Pembacaan & Kompresi Foto Lebih Andal**:
@@ -64,4 +64,4 @@
 
 ## Penutup
 
-Aplikasi ini dibuat oleh **ewith revenge** — final rilis **v2.0.0** sudah fix dan siap dipakai untuk para **Mitra Starlite** maupun pemakaian pribadi dengan **Template 2026**. **Semoga bermanfaat!**
+Aplikasi ini dibuat oleh **ewith revenge** — final rilis **v2.0.0** sudah fix dan siap dipakai **Semoga bermanfaat!**
